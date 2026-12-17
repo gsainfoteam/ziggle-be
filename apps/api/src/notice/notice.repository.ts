@@ -430,7 +430,7 @@ export class NoticeRepository {
                 deadline: deadline ?? null,
               },
             },
-            currentDeadline: deadline ?? notice.currentDeadline,
+            ...(deadline ? { currentDeadline: deadline } : {}),
             lastEditedAt: new Date(),
             updatedAt: new Date(),
             summary: null,

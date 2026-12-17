@@ -73,13 +73,16 @@ describe('NoticeService.addNoticeAdditional', () => {
     const notice = createNoticeRecord(deadline);
     findUniqueOrThrow.mockResolvedValue(notice);
     update.mockImplementation(async ({ data }) => {
-      notice.currentDeadline = data.currentDeadline;
+      if (data.currentDeadline !== undefined) {
+        notice.currentDeadline = data.currentDeadline;
+      }
       notice.contents.push({
         ...data.contents.create,
         createdAt: new Date('2029-12-02T00:00:00.000Z'),
       });
       return { ...notice, lastEditedAt: data.lastEditedAt };
     });
+    return notice;
   };
 
   beforeEach(() => {
@@ -99,7 +102,7 @@ describe('NoticeService.addNoticeAdditional', () => {
     ['null', { deadline: null }],
     ['omitted', {}],
   ] as const)(
-    'keeps the current deadline when the deadline is %s',
+    'keeps the current deadline without writing currentDeadline when the deadline is %s',
     async (_, input) => {
       const result = await addNotice(input);
 
@@ -108,7 +111,6 @@ describe('NoticeService.addNoticeAdditional', () => {
       expect(update).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
-            currentDeadline,
             contents: {
               create: expect.objectContaining({
                 deadline: null,
@@ -117,9 +119,37 @@ describe('NoticeService.addNoticeAdditional', () => {
           }),
         }),
       );
+      expect(update.mock.calls[0][0].data).not.toHaveProperty(
+        'currentDeadline',
+      );
       expect(enqueueSummarization).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('does not overwrite a concurrently updated currentDeadline when deadline is null', async () => {
+    const staleNotice = createNoticeRecord(currentDeadline);
+    const liveNotice = createNoticeRecord(newDeadline);
+    findUniqueOrThrow
+      .mockResolvedValueOnce(staleNotice)
+      .mockResolvedValueOnce(staleNotice)
+      .mockResolvedValueOnce(liveNotice);
+    update.mockImplementationOnce(async ({ data }) => {
+      if (data.currentDeadline !== undefined) {
+        liveNotice.currentDeadline = data.currentDeadline;
+      }
+      liveNotice.contents.push({
+        ...data.contents.create,
+        createdAt: new Date('2029-12-02T00:00:00.000Z'),
+      });
+      return { ...liveNotice, lastEditedAt: data.lastEditedAt };
+    });
+
+    const result = await addNotice({ deadline: null });
+
+    expect(result.currentDeadline).toEqual(newDeadline);
+    expect(result.additionalContents).toMatchObject([{ deadline: null }]);
+    expect(update.mock.calls[0][0].data).not.toHaveProperty('currentDeadline');
+  });
 
   it('updates an existing deadline when a new date is supplied', async () => {
     const result = await addNotice({ deadline: newDeadline.toISOString() });
