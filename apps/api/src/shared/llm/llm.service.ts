@@ -1,10 +1,25 @@
 import { Injectable } from '@nestjs/common';
 import OpenAI from 'openai';
+import { z } from 'zod/v4';
 import { CustomConfigService } from '@lib/custom-config';
 import {
   buildNoticeSummaryUserPrompt,
+  buildTranslationSystemPrompt,
   NOTICE_SUMMARY_SYSTEM_PROMPT,
 } from './llm.prompts';
+
+export type TranslationLanguage = 'ko' | 'en-US';
+
+const translationResponse = z.object({
+  choices: z
+    .array(
+      z.object({
+        finish_reason: z.literal('stop'),
+        message: z.object({ content: z.string().trim().min(1) }),
+      }),
+    )
+    .min(1),
+});
 
 export interface NoticeSummary {
   summary: string;
@@ -13,13 +28,47 @@ export interface NoticeSummary {
 
 @Injectable()
 export class LlmService {
-  private client: OpenAI;
+  private client?: OpenAI;
 
-  constructor(private configService: CustomConfigService) {
-    this.client = new OpenAI({
-      apiKey: this.configService.LETSUR_API_KEY,
-      baseURL: this.configService.LETSUR_GATEWAY_URL,
+  constructor(private readonly configService: CustomConfigService) {}
+
+  async translate({
+    text,
+    targetLang,
+  }: {
+    text: string;
+    targetLang: TranslationLanguage;
+  }): Promise<string> {
+    if (!text || text.trim().length === 0) {
+      throw new Error('Text to translate cannot be empty');
+    }
+
+    const baseUrl = this.configService.LETSUR_GATEWAY_URL.replace(/\/+$/, '');
+    const language = targetLang === 'ko' ? 'Korean' : 'American English';
+    const response = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.configService.LETSUR_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: this.configService.LLM_MODEL,
+        messages: [
+          { role: 'system', content: buildTranslationSystemPrompt(language) },
+          { role: 'user', content: text },
+        ],
+        max_completion_tokens: 8192,
+      }),
+      signal: AbortSignal.timeout(60_000),
     });
+    if (!response.ok) {
+      throw new Error(`Translation gateway returned HTTP ${response.status}`);
+    }
+    const result = translationResponse.safeParse(await response.json());
+    if (!result.success) {
+      throw new Error('Invalid or incomplete translation');
+    }
+    return result.data.choices[0].message.content;
   }
 
   async summarize(
@@ -34,6 +83,10 @@ export class LlmService {
     const deadlineDateLabel = deadline
       ? `${deadline.getUTCFullYear()}년 ${deadline.getUTCMonth() + 1}월 ${deadline.getUTCDate()}일`
       : null;
+    this.client ??= new OpenAI({
+      apiKey: this.configService.LETSUR_API_KEY,
+      baseURL: this.configService.LETSUR_GATEWAY_URL,
+    });
     const response = await this.client.chat.completions.create({
       model: this.configService.LLM_MODEL,
       messages: [
