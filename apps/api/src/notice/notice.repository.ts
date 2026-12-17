@@ -427,7 +427,7 @@ export class NoticeRepository {
                 lang: 'ko',
                 title: title ?? notice.contents[0].title,
                 body,
-                deadline,
+                deadline: deadline ?? null,
               },
             },
             currentDeadline: deadline ?? notice.currentDeadline,
