@@ -108,12 +108,17 @@ export class TranslateRateLimitService {
         );
         return;
       }
-      this.probeInFlight = true;
-    } else if (this.inFlightEvalCount >= TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT) {
+    }
+
+    if (this.inFlightEvalCount >= TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT) {
       this.logger.warn(
         'Translate rate limit Redis in-flight limit reached; failing open',
       );
       return;
+    }
+
+    if (isHalfOpenProbe) {
+      this.probeInFlight = true;
     }
 
     const userPerMinute = this.resolveLimit(
@@ -156,7 +161,9 @@ export class TranslateRateLimitService {
         });
 
       rawResult = await this.executeEvalWithTimeout(evalPromise);
-      this.circuitOpenUntilMs = 0;
+      if (isHalfOpenProbe) {
+        this.circuitOpenUntilMs = 0;
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.name : 'UnknownError';
       if (reason === 'TimeoutError' || isHalfOpenProbe) {

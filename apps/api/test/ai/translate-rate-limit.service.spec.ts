@@ -395,6 +395,108 @@ describe('TranslateRateLimitService', () => {
       jest.useRealTimers();
     }
   });
+
+  it('bounds half-open probes by in-flight limit and recovers once a slot settles', async () => {
+    jest.useFakeTimers();
+    try {
+      const resolvers: Array<(value: unknown) => void> = [];
+      const evalMock = jest.fn(
+        () =>
+          new Promise<unknown>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      );
+      const service = new TranslateRateLimitService(
+        { eval: evalMock } as unknown as Redis,
+        {} as CustomConfigService,
+      );
+
+      // Fill all in-flight slots and let their request timeouts open the circuit
+      const stalled = Array.from(
+        { length: TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT },
+        () => service.consume(userA),
+      );
+      await jest.advanceTimersByTimeAsync(
+        TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS,
+      );
+      await Promise.all(stalled);
+      expect(evalMock).toHaveBeenCalledTimes(
+        TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT,
+      );
+
+      // Even after cooldown expires, a half-open probe must not exceed MAX_IN_FLIGHT
+      await jest.advanceTimersByTimeAsync(TRANSLATE_RATE_LIMIT_COOLDOWN_MS);
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(
+        TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT,
+      );
+
+      // Once one stalled Redis promise settles, a single recovery probe runs
+      resolvers[0]([1, 0, 0]);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      evalMock.mockResolvedValueOnce([1, 0, 0]);
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(
+        TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT + 1,
+      );
+
+      resolvers.slice(1).forEach((resolve) => resolve([1, 0, 0]));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not let an earlier ordinary request clear a newly opened circuit', async () => {
+    jest.useFakeTimers();
+    try {
+      let resolveSecond!: (value: unknown) => void;
+      const evalMock = jest
+        .fn()
+        .mockReturnValueOnce(new Promise<unknown>(() => undefined))
+        .mockReturnValueOnce(
+          new Promise<unknown>((resolve) => {
+            resolveSecond = resolve;
+          }),
+        )
+        .mockResolvedValueOnce([1, 0, 0]);
+      const service = new TranslateRateLimitService(
+        { eval: evalMock } as unknown as Redis,
+        {} as CustomConfigService,
+      );
+
+      // Request A starts at t=0
+      const reqA = service.consume(userA);
+      await jest.advanceTimersByTimeAsync(500);
+
+      // Request B starts at t=500 before circuit opens
+      const reqB = service.consume(userA);
+      await jest.advanceTimersByTimeAsync(500);
+
+      // At t=1000, Request A times out and opens circuit until t=11000
+      await expect(reqA).resolves.toBeUndefined();
+
+      // At t=1100, Request B succeeds, but must NOT clear the newly opened circuit
+      await jest.advanceTimersByTimeAsync(100);
+      resolveSecond([1, 0, 0]);
+      await expect(reqB).resolves.toBeUndefined();
+
+      // At t=1200 (still inside cooldown), Request C fails open without calling eval
+      await jest.advanceTimersByTimeAsync(100);
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(2);
+
+      // After cooldown expires at t=11000, half-open probe runs and succeeds
+      await jest.advanceTimersByTimeAsync(
+        TRANSLATE_RATE_LIMIT_COOLDOWN_MS - 200,
+      );
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('Translate rate limit env validation', () => {
