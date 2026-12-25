@@ -280,16 +280,43 @@ describe('TranslateRateLimitService', () => {
     );
   });
 
-  it('fails open with a warning log when Redis returns an unexpected response', async () => {
-    const evalMock = jest.fn().mockResolvedValueOnce('unexpected');
+  it.each<unknown>([
+    'unexpected',
+    [null, null, null],
+    [0, -1, 99],
+    [0, 0, 1],
+    [0, 10, 4],
+    [0, 1.5, 1],
+    [1, 5, 1],
+    [1, 0, 0, 0],
+    ['0', '10', '1'],
+  ])(
+    'fails open with a warning log when Redis returns malformed response %p',
+    async (malformed) => {
+      const evalMock = jest.fn().mockResolvedValueOnce(malformed);
+      const service = new TranslateRateLimitService(
+        { eval: evalMock } as unknown as Redis,
+        {} as CustomConfigService,
+      );
+
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Translate rate limit received unexpected Redis response; failing open',
+      );
+    },
+  );
+
+  it('fails open without enqueuing eval when Redis client status is not ready', async () => {
+    const evalMock = jest.fn();
     const service = new TranslateRateLimitService(
-      { eval: evalMock } as unknown as Redis,
+      { status: 'reconnecting', eval: evalMock } as unknown as Redis,
       {} as CustomConfigService,
     );
 
     await expect(service.consume(userA)).resolves.toBeUndefined();
+    expect(evalMock).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalledWith(
-      'Translate rate limit received unexpected Redis response; failing open',
+      'Translate rate limit Redis client is not ready; failing open (status=reconnecting)',
     );
   });
 

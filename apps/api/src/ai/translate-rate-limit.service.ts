@@ -85,6 +85,16 @@ export class TranslateRateLimitService {
   ) {}
 
   async consume(userUuid: string): Promise<void> {
+    if (
+      typeof this.redis.status === 'string' &&
+      this.redis.status !== 'ready'
+    ) {
+      this.logger.warn(
+        `Translate rate limit Redis client is not ready; failing open (status=${this.redis.status})`,
+      );
+      return;
+    }
+
     const userPerMinute = this.resolveLimit(
       this.configService.TRANSLATE_RATE_LIMIT_USER_PER_MINUTE,
       DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_MINUTE,
@@ -190,25 +200,50 @@ export class TranslateRateLimitService {
     retryAfterSeconds: number;
     blockedBucket: number;
   } | null {
-    if (!Array.isArray(rawResult) || rawResult.length < 3) {
+    if (!Array.isArray(rawResult) || rawResult.length !== 3) {
       return null;
     }
-    const allowedCode = Number(rawResult[0]);
-    const retryAfter = Number(rawResult[1]);
-    const blockedBucket = Number(rawResult[2]);
+    const [rawAllowed, rawRetryAfter, rawBlockedBucket] = rawResult;
 
     if (
-      (allowedCode !== 0 && allowedCode !== 1) ||
-      !Number.isFinite(retryAfter) ||
-      !Number.isFinite(blockedBucket)
+      typeof rawAllowed !== 'number' ||
+      typeof rawRetryAfter !== 'number' ||
+      typeof rawBlockedBucket !== 'number' ||
+      !Number.isInteger(rawAllowed) ||
+      !Number.isInteger(rawRetryAfter) ||
+      !Number.isInteger(rawBlockedBucket)
     ) {
       return null;
     }
 
-    return {
-      allowed: allowedCode === 1,
-      retryAfterSeconds: Math.max(1, Math.ceil(retryAfter)),
-      blockedBucket,
-    };
+    if (rawAllowed === 1) {
+      if (rawRetryAfter !== 0 || rawBlockedBucket !== 0) {
+        return null;
+      }
+      return {
+        allowed: true,
+        retryAfterSeconds: 0,
+        blockedBucket: 0,
+      };
+    }
+
+    if (rawAllowed === 0) {
+      if (
+        rawRetryAfter < 1 ||
+        !Object.prototype.hasOwnProperty.call(
+          BLOCKED_SCOPE_BY_INDEX,
+          rawBlockedBucket,
+        )
+      ) {
+        return null;
+      }
+      return {
+        allowed: false,
+        retryAfterSeconds: rawRetryAfter,
+        blockedBucket: rawBlockedBucket,
+      };
+    }
+
+    return null;
   }
 }
