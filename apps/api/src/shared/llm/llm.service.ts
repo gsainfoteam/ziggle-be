@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import OpenAI from 'openai';
+import pLimit from 'p-limit';
 import { z } from 'zod/v4';
 import { CustomConfigService } from '@lib/custom-config';
 import {
@@ -7,8 +8,17 @@ import {
   buildTranslationSystemPrompt,
   NOTICE_SUMMARY_SYSTEM_PROMPT,
 } from './llm.prompts';
+import {
+  DEFAULT_MAX_CHUNK_CHARS,
+  planTranslationChunks,
+} from './translation-chunker';
 
 export type TranslationLanguage = 'ko' | 'en-US';
+
+const TRANSLATION_CONCURRENCY = 4;
+const TRANSLATION_CHUNK_MAX_CHARS = DEFAULT_MAX_CHUNK_CHARS;
+const TRANSLATION_CHUNK_TIMEOUT_MS = 60_000;
+const TRANSLATION_MAX_COMPLETION_TOKENS = 8192;
 
 const translationResponse = z.object({
   choices: z
@@ -21,6 +31,40 @@ const translationResponse = z.object({
     .min(1),
 });
 
+const gatewayMetadataSchema = z.object({
+  choices: z
+    .array(
+      z.object({
+        finish_reason: z.unknown().optional(),
+      }),
+    )
+    .optional(),
+  usage: z
+    .object({
+      prompt_tokens: z.number().optional(),
+      completion_tokens: z.number().optional(),
+      total_tokens: z.number().optional(),
+    })
+    .optional(),
+});
+
+function formatGatewayMetadata(payload: unknown): {
+  finishReason: string;
+  usage: string;
+} {
+  const parsed = gatewayMetadataSchema.safeParse(payload);
+  if (!parsed.success) {
+    return { finishReason: 'unknown', usage: 'unavailable' };
+  }
+  const rawFinishReason = parsed.data.choices?.[0]?.finish_reason;
+  const finishReason =
+    typeof rawFinishReason === 'string' ? rawFinishReason : 'unknown';
+  const usage = parsed.data.usage
+    ? JSON.stringify(parsed.data.usage)
+    : 'unavailable';
+  return { finishReason, usage };
+}
+
 export interface NoticeSummary {
   summary: string;
   keywords: string[];
@@ -28,6 +72,7 @@ export interface NoticeSummary {
 
 @Injectable()
 export class LlmService {
+  private readonly logger = new Logger(LlmService.name);
   private client?: OpenAI;
 
   constructor(private readonly configService: CustomConfigService) {}
@@ -43,29 +88,122 @@ export class LlmService {
       throw new Error('Text to translate cannot be empty');
     }
 
+    const plan = planTranslationChunks(text, TRANSLATION_CHUNK_MAX_CHARS);
+    if (plan.chunks.length === 0) {
+      return text;
+    }
+
+    if (plan.chunks.length === 1) {
+      const translated = await this.translateChunk({
+        text: plan.chunks[0],
+        targetLang,
+        chunkIndex: 0,
+        totalChunks: 1,
+      });
+      return plan.reassemble([translated]);
+    }
+
+    const limit = pLimit(TRANSLATION_CONCURRENCY);
+    const batchController = new AbortController();
+
+    const translatedChunks = await Promise.all(
+      plan.chunks.map((chunk, chunkIndex) =>
+        limit(async () => {
+          if (batchController.signal.aborted) {
+            throw new Error('Translation batch aborted');
+          }
+          try {
+            return await this.translateChunk({
+              text: chunk,
+              targetLang,
+              chunkIndex,
+              totalChunks: plan.chunks.length,
+              abortSignal: batchController.signal,
+            });
+          } catch (error) {
+            batchController.abort();
+            throw error;
+          }
+        }),
+      ),
+    );
+
+    return plan.reassemble(translatedChunks);
+  }
+
+  private async translateChunk({
+    text,
+    targetLang,
+    chunkIndex,
+    totalChunks,
+    abortSignal,
+  }: {
+    text: string;
+    targetLang: TranslationLanguage;
+    chunkIndex: number;
+    totalChunks: number;
+    abortSignal?: AbortSignal;
+  }): Promise<string> {
+    const startedAt = Date.now();
     const baseUrl = this.configService.LETSUR_GATEWAY_URL.replace(/\/+$/, '');
     const language = targetLang === 'ko' ? 'Korean' : 'American English';
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.configService.LETSUR_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: this.configService.LLM_MODEL,
-        messages: [
-          { role: 'system', content: buildTranslationSystemPrompt(language) },
-          { role: 'user', content: text },
-        ],
-        max_completion_tokens: 8192,
-      }),
-      signal: AbortSignal.timeout(60_000),
-    });
+    const timeoutSignal = AbortSignal.timeout(TRANSLATION_CHUNK_TIMEOUT_MS);
+    const signal = abortSignal
+      ? AbortSignal.any([abortSignal, timeoutSignal])
+      : timeoutSignal;
+
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.configService.LETSUR_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: this.configService.LLM_MODEL,
+          messages: [
+            { role: 'system', content: buildTranslationSystemPrompt(language) },
+            { role: 'user', content: text },
+          ],
+          max_completion_tokens: TRANSLATION_MAX_COMPLETION_TOKENS,
+        }),
+        signal,
+      });
+    } catch (error) {
+      const elapsedMs = Date.now() - startedAt;
+      const reason = error instanceof Error ? error.name : 'UnknownError';
+      this.logger.error(
+        `Translation chunk request failed (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs}, reason=${reason})`,
+      );
+      throw error;
+    }
+
+    const elapsedMs = Date.now() - startedAt;
     if (!response.ok) {
+      this.logger.error(
+        `Translation gateway returned HTTP ${response.status} (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs})`,
+      );
       throw new Error(`Translation gateway returned HTTP ${response.status}`);
     }
-    const result = translationResponse.safeParse(await response.json());
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      const reason = error instanceof Error ? error.name : 'UnknownError';
+      this.logger.error(
+        `Failed to parse translation gateway JSON (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs}, reason=${reason})`,
+      );
+      throw error;
+    }
+
+    const result = translationResponse.safeParse(payload);
     if (!result.success) {
+      const { finishReason, usage } = formatGatewayMetadata(payload);
+      this.logger.error(
+        `Invalid or incomplete translation (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, finish_reason=${finishReason}, usage=${usage}, elapsedMs=${elapsedMs})`,
+      );
       throw new Error('Invalid or incomplete translation');
     }
     return result.data.choices[0].message.content;
