@@ -100,7 +100,13 @@ export class LlmService {
         chunkIndex: 0,
         totalChunks: 1,
       });
-      return plan.reassemble([translated]);
+      const reassembled = plan.reassemble([translated]);
+      if (plan.chunks[0] !== text) {
+        return reassembled;
+      }
+      const leading = text.match(/^\s*/)?.[0] ?? '';
+      const trailing = text.match(/\s*$/)?.[0] ?? '';
+      return `${leading}${reassembled}${trailing}`;
     }
 
     const limit = pLimit(TRANSLATION_CONCURRENCY);
@@ -184,6 +190,7 @@ export class LlmService {
       this.logger.error(
         `Translation gateway returned HTTP ${response.status} (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs})`,
       );
+      await response.body?.cancel().catch(() => undefined);
       throw new Error(`Translation gateway returned HTTP ${response.status}`);
     }
 
@@ -195,7 +202,7 @@ export class LlmService {
       this.logger.error(
         `Failed to parse translation gateway JSON (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs}, reason=${reason})`,
       );
-      throw error;
+      throw new Error('Failed to parse translation gateway response');
     }
 
     const result = translationResponse.safeParse(payload);

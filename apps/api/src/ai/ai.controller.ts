@@ -34,7 +34,8 @@ export class AiController {
 
   @ApiOperation({
     summary: 'Translate text',
-    description: 'Translate text to the target language',
+    description:
+      'Translate text to the target language. HTML tags, attributes, and links are preserved on a best-effort basis by the LLM and are not strictly verified against the source structure.',
   })
   @ApiOkResponse({
     type: TranslateResDto,

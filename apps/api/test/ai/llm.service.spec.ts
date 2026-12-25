@@ -97,18 +97,84 @@ describe('LlmService.translate', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('throws on non-OK HTTP responses', async () => {
+  it('preserves leading and trailing whitespace on short inputs', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: '   Hello world   ' },
+          },
+        ],
+      }),
+    });
+
+    const result = await llmService.translate({
+      text: '\n  안녕 세상\n',
+      targetLang: 'en-US',
+    });
+
+    expect(result).toBe('\n  Hello world\n');
+  });
+
+  it('throws on non-OK HTTP responses and cancels the response body', async () => {
     const loggerErrorSpy = jest
       .spyOn(Logger.prototype, 'error')
       .mockImplementation();
+    const cancel = jest.fn().mockRejectedValueOnce(new Error('cancel failed'));
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 502,
+      body: { cancel },
     });
 
     await expect(
       llmService.translate({ text: '안녕', targetLang: 'en-US' }),
     ).rejects.toThrow('Translation gateway returned HTTP 502');
+    expect(cancel).toHaveBeenCalledTimes(1);
+    loggerErrorSpy.mockRestore();
+  });
+
+  it('throws a sanitized error without leaking body text when gateway JSON parsing fails', async () => {
+    const loggerErrorSpy = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation();
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => {
+        throw new SyntaxError(
+          'Unexpected token \'P\', "PRIVATE_TRANSLATION_BODY" is not valid JSON',
+        );
+      },
+    });
+
+    await expect(
+      llmService.translate({ text: '안녕', targetLang: 'en-US' }),
+    ).rejects.toThrow('Failed to parse translation gateway response');
+
+    try {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError(
+            'Unexpected token \'P\', "PRIVATE_TRANSLATION_BODY" is not valid JSON',
+          );
+        },
+      });
+      await llmService.translate({ text: '안녕', targetLang: 'en-US' });
+    } catch (err) {
+      expect(err instanceof Error ? err.message : '').not.toContain(
+        'PRIVATE_TRANSLATION_BODY',
+      );
+      expect(err instanceof Error ? err.stack : '').not.toContain(
+        'PRIVATE_TRANSLATION_BODY',
+      );
+    }
+
+    expect(String(loggerErrorSpy.mock.calls[0]?.[0] ?? '')).not.toContain(
+      'PRIVATE_TRANSLATION_BODY',
+    );
     loggerErrorSpy.mockRestore();
   });
 

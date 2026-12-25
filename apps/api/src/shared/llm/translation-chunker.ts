@@ -22,6 +22,12 @@ interface DomNode {
   sourceCodeLocation?: SourceCodeLocation;
 }
 
+interface LocatedNode {
+  node: DomNode;
+  start: number;
+  end: number;
+}
+
 interface WrapperSpec {
   open: string;
   close: string;
@@ -32,37 +38,66 @@ type TemplateSegment =
   | { kind: 'literal'; text: string }
   | { kind: 'chunk'; chunkIndex: number; wrapper?: WrapperSpec };
 
+type WorkItem =
+  | { kind: 'literal'; text: string }
+  | {
+      kind: 'nodes';
+      nodes: DomNode[];
+      rangeStart: number;
+      rangeEnd: number;
+      parentTag?: string;
+    }
+  | {
+      kind: 'located';
+      items: LocatedNode[];
+      index: number;
+      cursor: number;
+      rangeEnd: number;
+      parentTag?: string;
+    };
+
 export interface TranslationPlan {
   chunks: string[];
   reassemble: (translatedChunks: string[]) => string;
 }
 
-const CONTAINER_WRAPPERS: Record<string, WrapperSpec> = {
-  table: { open: '<table>', close: '</table>', tagChain: ['table'] },
-  thead: {
-    open: '<table><thead>',
-    close: '</thead></table>',
-    tagChain: ['table', 'thead'],
-  },
-  tbody: {
-    open: '<table><tbody>',
-    close: '</tbody></table>',
-    tagChain: ['table', 'tbody'],
-  },
-  tfoot: {
-    open: '<table><tfoot>',
-    close: '</tfoot></table>',
-    tagChain: ['table', 'tfoot'],
-  },
-  tr: {
-    open: '<table><tbody><tr>',
-    close: '</tr></tbody></table>',
-    tagChain: ['table', 'tbody', 'tr'],
-  },
-  ul: { open: '<ul>', close: '</ul>', tagChain: ['ul'] },
-  ol: { open: '<ol>', close: '</ol>', tagChain: ['ol'] },
-  dl: { open: '<dl>', close: '</dl>', tagChain: ['dl'] },
+const TBODY_WRAPPER: WrapperSpec = {
+  open: '<table><tbody>',
+  close: '</tbody></table>',
+  tagChain: ['table', 'tbody'],
 };
+
+const CONTAINER_WRAPPERS = new Map<string, WrapperSpec>([
+  ['table', { open: '<table>', close: '</table>', tagChain: ['table'] }],
+  [
+    'thead',
+    {
+      open: '<table><thead>',
+      close: '</thead></table>',
+      tagChain: ['table', 'thead'],
+    },
+  ],
+  ['tbody', TBODY_WRAPPER],
+  [
+    'tfoot',
+    {
+      open: '<table><tfoot>',
+      close: '</tfoot></table>',
+      tagChain: ['table', 'tfoot'],
+    },
+  ],
+  [
+    'tr',
+    {
+      open: '<table><tbody><tr>',
+      close: '</tr></tbody></table>',
+      tagChain: ['table', 'tbody', 'tr'],
+    },
+  ],
+  ['ul', { open: '<ul>', close: '</ul>', tagChain: ['ul'] }],
+  ['ol', { open: '<ol>', close: '</ol>', tagChain: ['ol'] }],
+  ['dl', { open: '<dl>', close: '</dl>', tagChain: ['dl'] }],
+]);
 
 const NON_TRANSLATABLE_TAGS = new Set([
   'colgroup',
@@ -73,7 +108,9 @@ const NON_TRANSLATABLE_TAGS = new Set([
   'noscript',
 ]);
 
-const ENTITY_PATTERN = /&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);/g;
+const SINGLE_ENTITY_PATTERN =
+  /^&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);$/;
+const MAX_ENTITY_LENGTH = 64;
 
 type CheerioLoadFragment = (
   content: string,
@@ -103,6 +140,7 @@ export function planTranslationChunks(
 
   const $ = loadFragment(source, { sourceCodeLocationInfo: true }, false);
   const rootNodes = $.root().contents().toArray() as unknown as DomNode[];
+  const translatableMap = buildTranslatableMap(rootNodes);
   const chunks: string[] = [];
   const segments: TemplateSegment[] = [];
 
@@ -154,45 +192,89 @@ export function planTranslationChunks(
     }
   };
 
-  const emitNodesInRange = (
-    nodes: DomNode[],
-    rangeStart: number,
-    rangeEnd: number,
-    parentTag?: string,
-  ) => {
-    const flatNodes = flattenImplicitNodes(nodes);
-    const located: Array<{ node: DomNode; start: number; end: number }> = [];
-    let monotonic = true;
-    let prevEnd = rangeStart;
-
-    for (const node of flatNodes) {
-      const loc = node.sourceCodeLocation;
-      if (!loc) {
-        monotonic = false;
-        break;
-      }
-      if (
-        loc.startOffset < prevEnd ||
-        loc.endOffset < loc.startOffset ||
-        loc.endOffset > rangeEnd
-      ) {
-        monotonic = false;
-        break;
-      }
-      located.push({ node, start: loc.startOffset, end: loc.endOffset });
-      prevEnd = loc.endOffset;
-    }
-
-    if (!monotonic) {
-      emitFallbackFragment(source.slice(rangeStart, rangeEnd), maxChunkChars);
+  const emitFallbackFragment = (fragment: string, limit: number) => {
+    if (fragment.length <= limit || !hasTagSyntax(fragment)) {
+      emitPlainText(fragment, limit);
       return;
     }
+    const parts = splitAtSafeHtmlBoundaries(fragment, limit);
+    for (const part of parts) {
+      if (part.trim().length === 0) {
+        pushLiteral(part);
+      } else {
+        pushChunk(part);
+      }
+    }
+  };
 
-    let cursor = rangeStart;
+  const workStack: WorkItem[] = [
+    {
+      kind: 'nodes',
+      nodes: rootNodes,
+      rangeStart: 0,
+      rangeEnd: source.length,
+    },
+  ];
+
+  while (workStack.length > 0) {
+    const item = workStack.pop()!;
+
+    if (item.kind === 'literal') {
+      pushLiteral(item.text);
+      continue;
+    }
+
+    if (item.kind === 'nodes') {
+      const flatNodes = flattenImplicitNodes(item.nodes);
+      const located: LocatedNode[] = [];
+      let monotonic = true;
+      let prevEnd = item.rangeStart;
+
+      for (const node of flatNodes) {
+        const loc = node.sourceCodeLocation;
+        if (!loc) {
+          monotonic = false;
+          break;
+        }
+        if (
+          loc.startOffset < prevEnd ||
+          loc.endOffset < loc.startOffset ||
+          loc.endOffset > item.rangeEnd
+        ) {
+          monotonic = false;
+          break;
+        }
+        located.push({ node, start: loc.startOffset, end: loc.endOffset });
+        prevEnd = loc.endOffset;
+      }
+
+      if (!monotonic) {
+        emitFallbackFragment(
+          source.slice(item.rangeStart, item.rangeEnd),
+          maxChunkChars,
+        );
+        continue;
+      }
+
+      workStack.push({
+        kind: 'located',
+        items: located,
+        index: 0,
+        cursor: item.rangeStart,
+        rangeEnd: item.rangeEnd,
+        parentTag: item.parentTag,
+      });
+      continue;
+    }
+
+    // Process a slice of located sibling nodes iteratively.
+    const { items, rangeEnd, parentTag } = item;
+    let cursor = item.cursor;
     let groupStart: number | null = null;
     let groupEnd: number | null = null;
     let groupHasTranslatable = false;
     let groupWrapper: WrapperSpec | undefined;
+    let pausedForOversized = false;
 
     const flushGroup = () => {
       if (groupStart === null || groupEnd === null) {
@@ -211,20 +293,20 @@ export function planTranslationChunks(
       groupWrapper = undefined;
     };
 
-    for (const { node, start, end } of located) {
+    for (let i = item.index; i < items.length; i++) {
+      const { node, start, end } = items[i];
       const nodeSlice = source.slice(start, end);
       const wrapper = resolveChildWrapper(parentTag, node);
       const wrapperOverhead = wrapper
         ? wrapper.open.length + wrapper.close.length
         : 0;
       const effectiveLimit = Math.max(1, maxChunkChars - wrapperOverhead);
-      const translatable = hasTranslatableText(node);
+      const translatable = translatableMap.get(node) ?? false;
       const isPureWhitespaceNode =
         node.type === 'text' && nodeSlice.trim().length === 0;
 
       if (!translatable && isPureWhitespaceNode) {
         if (groupStart !== null && groupEnd !== null) {
-          // Keep whitespace outside the chunk boundary unless another node joins the group.
           continue;
         }
         pushLiteral(source.slice(cursor, end));
@@ -238,7 +320,6 @@ export function planTranslationChunks(
         continue;
       }
 
-      // If this single node exceeds the limit, flush any pending group and split the node.
       if (nodeSlice.length > effectiveLimit) {
         flushGroup();
         if (cursor < start) {
@@ -248,16 +329,65 @@ export function planTranslationChunks(
 
         if (!translatable) {
           pushLiteral(nodeSlice);
-        } else if (node.type === 'text') {
-          emitPlainText(nodeSlice, effectiveLimit, wrapper);
-        } else {
-          splitOversizedElement(node, start, end, wrapper);
+          cursor = end;
+          continue;
         }
-        cursor = end;
-        continue;
+
+        if (node.type === 'text') {
+          emitPlainText(nodeSlice, effectiveLimit, wrapper);
+          cursor = end;
+          continue;
+        }
+
+        // Push continuation for remaining siblings, then decompose oversized element.
+        const loc = node.sourceCodeLocation;
+        const tagName = node.name?.toLowerCase();
+        const children = node.children ?? [];
+        const canDecompose =
+          Boolean(loc?.startTag) &&
+          children.length > 0 &&
+          !(tagName && NON_TRANSLATABLE_TAGS.has(tagName));
+
+        if (!canDecompose) {
+          pushChunk(nodeSlice, wrapper);
+          cursor = end;
+          continue;
+        }
+
+        const innerStart = loc!.startTag!.endOffset;
+        const innerEnd = loc!.endTag ? loc!.endTag.startOffset : end;
+        if (innerStart > innerEnd || innerStart < start || innerEnd > end) {
+          pushChunk(nodeSlice, wrapper);
+          cursor = end;
+          continue;
+        }
+
+        const openTag = source.slice(start, innerStart);
+        const closeTag = source.slice(innerEnd, end);
+
+        workStack.push({
+          kind: 'located',
+          items,
+          index: i + 1,
+          cursor: end,
+          rangeEnd,
+          parentTag,
+        });
+        if (closeTag.length > 0) {
+          workStack.push({ kind: 'literal', text: closeTag });
+        }
+        workStack.push({
+          kind: 'nodes',
+          nodes: children,
+          rangeStart: innerStart,
+          rangeEnd: innerEnd,
+          parentTag: tagName,
+        });
+        pushLiteral(openTag);
+        pausedForOversized = true;
+        break;
       }
 
-      // Check whether this node can be appended to the active group.
       const sameWrapper = isSameWrapper(groupWrapper, wrapper);
       if (
         groupStart !== null &&
@@ -270,7 +400,6 @@ export function planTranslationChunks(
         continue;
       }
 
-      // Flush current group and start a new one.
       flushGroup();
       if (cursor < start) {
         pushLiteral(source.slice(cursor, start));
@@ -287,68 +416,13 @@ export function planTranslationChunks(
       }
     }
 
-    flushGroup();
-    if (cursor < rangeEnd) {
-      pushLiteral(source.slice(cursor, rangeEnd));
-    }
-  };
-
-  const splitOversizedElement = (
-    node: DomNode,
-    start: number,
-    end: number,
-    wrapper?: WrapperSpec,
-  ) => {
-    const loc = node.sourceCodeLocation;
-    const tagName = node.name?.toLowerCase();
-    const children = node.children ?? [];
-
-    if (
-      !loc?.startTag ||
-      children.length === 0 ||
-      (tagName && NON_TRANSLATABLE_TAGS.has(tagName))
-    ) {
-      // Cannot split structurally further; emit as a single chunk if translatable.
-      if (hasTranslatableText(node)) {
-        pushChunk(source.slice(start, end), wrapper);
-      } else {
-        pushLiteral(source.slice(start, end));
-      }
-      return;
-    }
-
-    const innerStart = loc.startTag.endOffset;
-    const innerEnd = loc.endTag ? loc.endTag.startOffset : end;
-    if (innerStart > innerEnd || innerStart < start || innerEnd > end) {
-      pushChunk(source.slice(start, end), wrapper);
-      return;
-    }
-
-    const openTag = source.slice(start, innerStart);
-    const closeTag = source.slice(innerEnd, end);
-
-    pushLiteral(openTag);
-    emitNodesInRange(children, innerStart, innerEnd, tagName);
-    pushLiteral(closeTag);
-  };
-
-  const emitFallbackFragment = (fragment: string, limit: number) => {
-    if (fragment.length <= limit || !hasTagSyntax(fragment)) {
-      emitPlainText(fragment, limit);
-      return;
-    }
-    // Safe tag-aware fallback: split only outside tags/entities at boundary points.
-    const parts = splitAtSafeHtmlBoundaries(fragment, limit);
-    for (const part of parts) {
-      if (part.trim().length === 0) {
-        pushLiteral(part);
-      } else {
-        pushChunk(part);
+    if (!pausedForOversized) {
+      flushGroup();
+      if (cursor < rangeEnd) {
+        pushLiteral(source.slice(cursor, rangeEnd));
       }
     }
-  };
-
-  emitNodesInRange(rootNodes, 0, source.length);
+  }
 
   return {
     chunks,
@@ -373,16 +447,65 @@ export function planTranslationChunks(
   };
 }
 
+function buildTranslatableMap(rootNodes: DomNode[]): WeakMap<DomNode, boolean> {
+  const order: DomNode[] = [];
+  const stack: DomNode[] = [];
+  for (let i = rootNodes.length - 1; i >= 0; i--) {
+    stack.push(rootNodes[i]);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    order.push(node);
+    if (node.children && node.children.length > 0) {
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push(node.children[i]);
+      }
+    }
+  }
+
+  const map = new WeakMap<DomNode, boolean>();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const node = order[i];
+    if (node.type === 'comment' || node.type === 'directive') {
+      map.set(node, false);
+    } else if (node.type === 'text') {
+      map.set(node, isNonEmptyVisibleText(node.data ?? ''));
+    } else if (node.type === 'tag') {
+      const tagName = node.name?.toLowerCase();
+      if (tagName && NON_TRANSLATABLE_TAGS.has(tagName)) {
+        map.set(node, false);
+      } else if (!node.children || node.children.length === 0) {
+        map.set(node, false);
+      } else {
+        map.set(
+          node,
+          node.children.some((child) => map.get(child) === true),
+        );
+      }
+    } else {
+      map.set(node, false);
+    }
+  }
+  return map;
+}
+
 function flattenImplicitNodes(nodes: DomNode[]): DomNode[] {
   const result: DomNode[] = [];
-  for (const node of nodes) {
+  const stack: DomNode[] = [];
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    stack.push(nodes[i]);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
     if (
       node.type === 'tag' &&
       !node.sourceCodeLocation &&
       node.children &&
       node.children.length > 0
     ) {
-      result.push(...flattenImplicitNodes(node.children));
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push(node.children[i]);
+      }
     } else {
       result.push(node);
     }
@@ -399,9 +522,9 @@ function resolveChildWrapper(
   }
   const childTag = child.type === 'tag' ? child.name?.toLowerCase() : undefined;
   if (parentTag === 'table' && childTag === 'tr') {
-    return CONTAINER_WRAPPERS.tbody;
+    return TBODY_WRAPPER;
   }
-  return CONTAINER_WRAPPERS[parentTag];
+  return CONTAINER_WRAPPERS.get(parentTag);
 }
 
 function isSameWrapper(
@@ -415,26 +538,6 @@ function isSameWrapper(
     return false;
   }
   return a.open === b.open && a.close === b.close;
-}
-
-function hasTranslatableText(node: DomNode): boolean {
-  if (node.type === 'comment' || node.type === 'directive') {
-    return false;
-  }
-  if (node.type === 'text') {
-    return isNonEmptyVisibleText(node.data ?? '');
-  }
-  if (node.type === 'tag') {
-    const tagName = node.name?.toLowerCase();
-    if (tagName && NON_TRANSLATABLE_TAGS.has(tagName)) {
-      return false;
-    }
-    if (!node.children || node.children.length === 0) {
-      return false;
-    }
-    return node.children.some((child) => hasTranslatableText(child));
-  }
-  return false;
 }
 
 function isNonEmptyVisibleText(text: string): boolean {
@@ -573,6 +676,49 @@ function findLastBoundary(
   return best;
 }
 
+function findEnclosingEntity(
+  text: string,
+  point: number,
+): { start: number; end: number } | null {
+  const backLimit = Math.max(0, point - MAX_ENTITY_LENGTH);
+  let ampIdx = -1;
+  for (let i = point - 1; i >= backLimit; i--) {
+    const ch = text[i];
+    if (ch === '&') {
+      ampIdx = i;
+      break;
+    }
+    if (ch === ';' || ch === '<' || ch === '>' || /\s/.test(ch)) {
+      break;
+    }
+  }
+  if (ampIdx === -1) {
+    return null;
+  }
+
+  const fwdLimit = Math.min(text.length, ampIdx + MAX_ENTITY_LENGTH);
+  let semiIdx = -1;
+  for (let i = point; i < fwdLimit; i++) {
+    const ch = text[i];
+    if (ch === ';') {
+      semiIdx = i;
+      break;
+    }
+    if (ch === '&' || ch === '<' || ch === '>' || /\s/.test(ch)) {
+      break;
+    }
+  }
+  if (semiIdx === -1) {
+    return null;
+  }
+
+  const candidate = text.slice(ampIdx, semiIdx + 1);
+  if (!SINGLE_ENTITY_PATTERN.test(candidate)) {
+    return null;
+  }
+  return { start: ampIdx, end: semiIdx + 1 };
+}
+
 function adjustOutOfEntityOrSurrogate(
   text: string,
   start: number,
@@ -580,17 +726,10 @@ function adjustOutOfEntityOrSurrogate(
 ): number {
   let point = candidate;
 
-  // Avoid splitting inside an HTML entity like &nbsp; or &#160;
-  const searchStart = Math.max(start, candidate - 16);
-  const searchEnd = Math.min(text.length, candidate + 16);
-  const region = text.slice(searchStart, searchEnd);
-  for (const match of region.matchAll(ENTITY_PATTERN)) {
-    const entityStart = searchStart + (match.index ?? 0);
-    const entityEnd = entityStart + match[0].length;
-    if (entityStart < point && point < entityEnd) {
-      point = entityStart > start ? entityStart : entityEnd;
-      break;
-    }
+  // Avoid splitting inside an HTML entity (including long named entities up to 33+ chars)
+  const entity = findEnclosingEntity(text, point);
+  if (entity && entity.start < point && point < entity.end) {
+    point = entity.start > start ? entity.start : entity.end;
   }
 
   // Avoid splitting a UTF-16 surrogate pair

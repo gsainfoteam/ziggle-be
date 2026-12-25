@@ -199,7 +199,7 @@ describe('translation-chunker', () => {
     expect(plan.reassemble(plan.chunks)).toBe(text);
   });
 
-  it('never splits inside HTML entities or UTF-16 surrogate pairs', () => {
+  it('never splits inside HTML entities (short or long) or UTF-16 surrogate pairs', () => {
     const entityHeavy = '&nbsp;'.repeat(40);
     const entityParts = splitPlainText(entityHeavy, 20);
     expect(entityParts.join('')).toBe(entityHeavy);
@@ -207,6 +207,17 @@ describe('translation-chunker', () => {
       expect(part.startsWith('&nbsp;') || part.length === 0).toBe(true);
       expect(part.endsWith('&nbsp;') || part.length === 0).toBe(true);
     }
+
+    const longEntity = '&CounterClockwiseContourIntegral;';
+    const longEntityInput = `${'a'.repeat(3480)}${longEntity}${'b'.repeat(40)}`;
+    const longEntityPlan = planTranslationChunks(longEntityInput, 3500);
+    expect(longEntityPlan.chunks.length).toBeGreaterThan(1);
+    expect(
+      longEntityPlan.chunks.some((chunk) => chunk.includes(longEntity)),
+    ).toBe(true);
+    expect(longEntityPlan.reassemble(longEntityPlan.chunks)).toBe(
+      longEntityInput,
+    );
 
     const emojiHeavy = '📢'.repeat(30);
     const emojiParts = splitPlainText(emojiHeavy, 15);
@@ -216,7 +227,32 @@ describe('translation-chunker', () => {
     }
   });
 
-  it('unwraps LLM responses with whitespace or omitted tbody gracefully', () => {
+  it('ignores inherited Object.prototype names as wrapper tags', () => {
+    for (const tag of ['constructor', 'toString']) {
+      const html = `<${tag}>${'가'.repeat(400)}</${tag}>`;
+      const plan = planTranslationChunks(html, 200);
+      expect(plan.chunks.length).toBeGreaterThan(1);
+      expect(plan.reassemble(plan.chunks)).toBe(html);
+    }
+  });
+
+  it('handles deeply nested DOM trees without call stack overflow', () => {
+    const closedDeep = `${'<div>'.repeat(4500)}안녕하세요${'</div>'.repeat(4500)}`;
+    const closedPlan = planTranslationChunks(closedDeep, 3500);
+    expect(closedPlan.chunks).toHaveLength(1);
+    expect(closedPlan.chunks[0].length).toBeLessThanOrEqual(3500);
+    expect(closedPlan.chunks[0]).toContain('안녕하세요');
+    expect(closedPlan.reassemble(closedPlan.chunks)).toBe(closedDeep);
+
+    const unclosedDeep = `${'<div>'.repeat(4500)}안녕하세요`;
+    const unclosedPlan = planTranslationChunks(unclosedDeep, 3500);
+    expect(unclosedPlan.chunks).toHaveLength(1);
+    expect(unclosedPlan.chunks[0].length).toBeLessThanOrEqual(3500);
+    expect(unclosedPlan.chunks[0]).toContain('안녕하세요');
+    expect(unclosedPlan.reassemble(unclosedPlan.chunks)).toBe(unclosedDeep);
+  });
+
+  it('unwraps LLM responses with whitespace, multiple rows, or omitted tbody gracefully', () => {
     const wrapper = {
       open: '<table><tbody>',
       close: '</tbody></table>',
@@ -225,10 +261,10 @@ describe('translation-chunker', () => {
 
     expect(
       unwrapTranslatedChunk(
-        '<table>\n  <tbody>\n    <tr><td>Hi</td></tr>\n  </tbody>\n</table>',
+        '<table>\n  <tbody>\n    <tr><td>Hi</td></tr>\n    <tr><td>There</td></tr>\n  </tbody>\n</table>',
         wrapper,
       ).trim(),
-    ).toBe('<tr><td>Hi</td></tr>');
+    ).toBe('<tr><td>Hi</td></tr>\n    <tr><td>There</td></tr>');
 
     expect(
       unwrapTranslatedChunk('<table><tr><td>Hi</td></tr></table>', wrapper),
