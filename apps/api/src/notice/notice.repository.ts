@@ -73,6 +73,27 @@ export class NoticeRepository {
     };
   }
 
+  private getAuthorFilter(
+    my: GetAllNoticeQueryDto['my'],
+    authorId?: string,
+    userUuid?: string,
+  ): Prisma.NoticeWhereInput {
+    const conditions: Prisma.NoticeWhereInput[] = [];
+    if (my === 'own' && userUuid !== undefined) {
+      conditions.push({ authorId: userUuid });
+    }
+    if (authorId !== undefined) {
+      conditions.push({ authorId });
+    }
+    if (conditions.length === 0) {
+      return {};
+    }
+    if (conditions.length === 1) {
+      return conditions[0];
+    }
+    return { AND: conditions };
+  }
+
   /**
    * this method is used to get the total count of the notices
    * @param param0 the query dto
@@ -80,7 +101,15 @@ export class NoticeRepository {
    * @returns the total count of the notices
    */
   async getTotalCount(
-    { search, tags, orderBy, my, category, groupId }: GetAllNoticeQueryDto,
+    {
+      search,
+      tags,
+      orderBy,
+      my,
+      category,
+      groupId,
+      authorId,
+    }: GetAllNoticeQueryDto,
     userUuid?: string,
   ): Promise<number> {
     return await this.prismaService.notice.count({
@@ -88,7 +117,7 @@ export class NoticeRepository {
         deletedAt: null,
         category,
         groupId,
-        authorId: my === 'own' ? userUuid : undefined,
+        ...this.getAuthorFilter(my, authorId, userUuid),
         reminders:
           my === 'reminders' ? { some: { uuid: userUuid } } : undefined,
         UserRecord:
@@ -129,6 +158,7 @@ export class NoticeRepository {
       my,
       category,
       groupId,
+      authorId,
     }: GetAllNoticeQueryDto,
     userUuid: string,
   ): Promise<NoticeListContent[]> {
@@ -153,7 +183,7 @@ export class NoticeRepository {
               }
             : {}),
           deletedAt: null,
-          authorId: my === 'own' ? userUuid : undefined,
+          ...this.getAuthorFilter(my, authorId, userUuid),
           reminders:
             my === 'reminders' ? { some: { uuid: userUuid } } : undefined,
           UserRecord:

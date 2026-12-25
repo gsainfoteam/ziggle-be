@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
 } from 'class-validator';
 
 export class GetAllNoticeQueryDto {
@@ -123,4 +124,15 @@ export class GetAllNoticeQueryDto {
   @IsOptional()
   @Expose({ name: 'group-id' })
   groupId?: string;
+
+  @ApiProperty({
+    example: '550e8400-e29b-41d4-a716-446655440000',
+    description: '작성자 아이디',
+    required: false,
+    name: 'author-id',
+  })
+  @IsUUID()
+  @IsOptional()
+  @Expose({ name: 'author-id' })
+  authorId?: string;
 }
