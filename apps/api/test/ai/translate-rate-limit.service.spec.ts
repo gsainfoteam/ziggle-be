@@ -14,9 +14,11 @@ import {
 import { validate } from '@lib/custom-config/env.validation';
 import Redis from 'ioredis';
 import {
+  TRANSLATE_RATE_LIMIT_COOLDOWN_MS,
   TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS,
   TRANSLATE_RATE_LIMIT_KEY_PREFIX,
   TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
+  TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT,
   TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
   TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS,
   TranslateRateLimitService,
@@ -320,12 +322,13 @@ describe('TranslateRateLimitService', () => {
     );
   });
 
-  it('fails open with a warning log when Redis eval hangs past timeout', async () => {
+  it('fails open with a warning log when Redis eval hangs past timeout and opens circuit during cooldown', async () => {
     jest.useFakeTimers();
     try {
       const evalMock = jest
         .fn()
-        .mockReturnValueOnce(new Promise<unknown>(() => undefined));
+        .mockReturnValueOnce(new Promise<unknown>(() => undefined))
+        .mockResolvedValueOnce([1, 0, 0]);
       const service = new TranslateRateLimitService(
         { eval: evalMock } as unknown as Redis,
         {} as CustomConfigService,
@@ -340,6 +343,54 @@ describe('TranslateRateLimitService', () => {
       expect(warnSpy).toHaveBeenCalledWith(
         'Translate rate limit Redis check failed; failing open (reason=TimeoutError)',
       );
+
+      // During cooldown window, subsequent requests fail open without enqueuing new evals
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(1);
+
+      // After cooldown expires, a single probe runs and closes the circuit on success
+      await jest.advanceTimersByTimeAsync(TRANSLATE_RATE_LIMIT_COOLDOWN_MS);
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('fails open without enqueuing eval once in-flight limit is reached', async () => {
+    jest.useFakeTimers();
+    try {
+      const resolvers: Array<(value: unknown) => void> = [];
+      const evalMock = jest.fn(
+        () =>
+          new Promise<unknown>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      );
+      const service = new TranslateRateLimitService(
+        { eval: evalMock } as unknown as Redis,
+        {} as CustomConfigService,
+      );
+
+      const pending = Array.from(
+        { length: TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT },
+        () => service.consume(userA),
+      );
+      expect(evalMock).toHaveBeenCalledTimes(
+        TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT,
+      );
+
+      // Excess concurrent request fails open immediately without calling redis.eval
+      await expect(service.consume(userA)).resolves.toBeUndefined();
+      expect(evalMock).toHaveBeenCalledTimes(
+        TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT,
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Translate rate limit Redis in-flight limit reached; failing open',
+      );
+
+      resolvers.forEach((resolve) => resolve([1, 0, 0]));
+      await Promise.all(pending);
     } finally {
       jest.useRealTimers();
     }

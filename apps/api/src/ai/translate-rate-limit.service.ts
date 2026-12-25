@@ -14,6 +14,8 @@ import { TranslateRateLimitException } from './translate-rate-limit.exception';
 export const TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS = 60;
 export const TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS = 86_400;
 export const TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS = 1_000;
+export const TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT = 16;
+export const TRANSLATE_RATE_LIMIT_COOLDOWN_MS = 10_000;
 export const TRANSLATE_RATE_LIMIT_KEY_PREFIX = 'rate-limit:{ai:translate}';
 
 const BLOCKED_SCOPE_BY_INDEX: Record<number, string> = {
@@ -78,6 +80,9 @@ return { 1, 0, 0 }
 @Trace()
 export class TranslateRateLimitService {
   private readonly logger = new Logger(TranslateRateLimitService.name);
+  private inFlightEvalCount = 0;
+  private circuitOpenUntilMs = 0;
+  private probeInFlight = false;
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
@@ -91,6 +96,22 @@ export class TranslateRateLimitService {
     ) {
       this.logger.warn(
         `Translate rate limit Redis client is not ready; failing open (status=${this.redis.status})`,
+      );
+      return;
+    }
+
+    const isHalfOpenProbe = this.circuitOpenUntilMs > 0;
+    if (isHalfOpenProbe) {
+      if (Date.now() < this.circuitOpenUntilMs || this.probeInFlight) {
+        this.logger.debug(
+          'Translate rate limit Redis circuit is open; failing open',
+        );
+        return;
+      }
+      this.probeInFlight = true;
+    } else if (this.inFlightEvalCount >= TRANSLATE_RATE_LIMIT_MAX_IN_FLIGHT) {
+      this.logger.warn(
+        'Translate rate limit Redis in-flight limit reached; failing open',
       );
       return;
     }
@@ -114,27 +135,41 @@ export class TranslateRateLimitService {
 
     let rawResult: unknown;
     try {
-      rawResult = await this.executeEvalWithTimeout(
-        this.redis.eval(
-          TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
-          3,
-          userMinuteKey,
-          userDayKey,
-          globalMinuteKey,
-          userPerMinute,
-          TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
-          userPerDay,
-          TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS,
-          globalPerMinute,
-          TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
-        ),
+      const evalPromise = this.redis.eval(
+        TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
+        3,
+        userMinuteKey,
+        userDayKey,
+        globalMinuteKey,
+        userPerMinute,
+        TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+        userPerDay,
+        TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS,
+        globalPerMinute,
+        TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
       );
+      this.inFlightEvalCount += 1;
+      void evalPromise
+        .catch(() => undefined)
+        .finally(() => {
+          this.inFlightEvalCount = Math.max(0, this.inFlightEvalCount - 1);
+        });
+
+      rawResult = await this.executeEvalWithTimeout(evalPromise);
+      this.circuitOpenUntilMs = 0;
     } catch (error) {
       const reason = error instanceof Error ? error.name : 'UnknownError';
+      if (reason === 'TimeoutError' || isHalfOpenProbe) {
+        this.circuitOpenUntilMs = Date.now() + TRANSLATE_RATE_LIMIT_COOLDOWN_MS;
+      }
       this.logger.warn(
         `Translate rate limit Redis check failed; failing open (reason=${reason})`,
       );
       return;
+    } finally {
+      if (isHalfOpenProbe) {
+        this.probeInFlight = false;
+      }
     }
 
     const parsed = this.parseEvalResult(rawResult);

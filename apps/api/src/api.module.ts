@@ -49,7 +49,6 @@ import { AiModule } from './ai/ai.module';
         options: {
           connectTimeout: 10000,
           commandTimeout: 10000,
-          socketTimeout: 10000,
         },
       }),
     }),
