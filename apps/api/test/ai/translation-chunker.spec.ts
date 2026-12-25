@@ -236,6 +236,52 @@ describe('translation-chunker', () => {
     }
   });
 
+  it('keeps non-translatable style/script/comment nodes out of translation chunks even after translatable siblings', () => {
+    const styleBlock =
+      '<style>.notice { color: red; font-weight: 700; }</style>';
+    const scriptBlock = '<script>window.__noticeInit = true;</script>';
+    const commentBlock = '<!-- internal metadata -->';
+    const longBody = `<p>${'학사공지 안내 문단입니다. '.repeat(250)}</p>`;
+    const html = [
+      '<p>첫 번째 안내 문단</p>',
+      styleBlock,
+      '<p>두 번째 안내 문단</p>',
+      scriptBlock,
+      commentBlock,
+      '<div><p>중첩 단락</p><style>.inner { margin: 0; }</style></div>',
+      longBody,
+    ].join('\n');
+
+    const plan = planTranslationChunks(html, 3500);
+
+    expect(plan.chunks.length).toBeGreaterThan(1);
+    for (const chunk of plan.chunks) {
+      expect(chunk).not.toContain('<style>');
+      expect(chunk).not.toContain('<script>');
+      expect(chunk).not.toContain('<!--');
+    }
+    expect(plan.reassemble(plan.chunks)).toBe(html);
+
+    const translated = plan.reassemble(
+      plan.chunks.map((chunk) =>
+        chunk
+          .replaceAll('첫 번째 안내 문단', 'First notice paragraph')
+          .replaceAll('두 번째 안내 문단', 'Second notice paragraph')
+          .replaceAll('중첩 단락', 'Nested paragraph')
+          .replaceAll(
+            '학사공지 안내 문단입니다.',
+            'Academic notice paragraph.',
+          ),
+      ),
+    );
+    expect(translated).toContain(styleBlock);
+    expect(translated).toContain(scriptBlock);
+    expect(translated).toContain(commentBlock);
+    expect(translated).toContain('<style>.inner { margin: 0; }</style>');
+    expect(translated).toContain('First notice paragraph');
+    expect(translated).toContain('Nested paragraph');
+  });
+
   it('handles deeply nested DOM trees without call stack overflow', () => {
     const closedDeep = `${'<div>'.repeat(4500)}안녕하세요${'</div>'.repeat(4500)}`;
     const closedPlan = planTranslationChunks(closedDeep, 3500);
