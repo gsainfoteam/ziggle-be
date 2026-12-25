@@ -13,6 +13,7 @@ import { TranslateRateLimitException } from './translate-rate-limit.exception';
 
 export const TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS = 60;
 export const TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS = 86_400;
+export const TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS = 1_000;
 export const TRANSLATE_RATE_LIMIT_KEY_PREFIX = 'rate-limit:{ai:translate}';
 
 const BLOCKED_SCOPE_BY_INDEX: Record<number, string> = {
@@ -103,18 +104,20 @@ export class TranslateRateLimitService {
 
     let rawResult: unknown;
     try {
-      rawResult = await this.redis.eval(
-        TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
-        3,
-        userMinuteKey,
-        userDayKey,
-        globalMinuteKey,
-        userPerMinute,
-        TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
-        userPerDay,
-        TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS,
-        globalPerMinute,
-        TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+      rawResult = await this.executeEvalWithTimeout(
+        this.redis.eval(
+          TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
+          3,
+          userMinuteKey,
+          userDayKey,
+          globalMinuteKey,
+          userPerMinute,
+          TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+          userPerDay,
+          TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS,
+          globalPerMinute,
+          TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+        ),
       );
     } catch (error) {
       const reason = error instanceof Error ? error.name : 'UnknownError';
@@ -139,6 +142,32 @@ export class TranslateRateLimitService {
         `Translate rate limit exceeded (scope=${scope}, retryAfter=${retryAfterSeconds}s)`,
       );
       throw new TranslateRateLimitException(retryAfterSeconds);
+    }
+  }
+
+  private async executeEvalWithTimeout(
+    evalPromise: Promise<unknown>,
+  ): Promise<unknown> {
+    let timeoutId: NodeJS.Timeout | undefined;
+    // Suppress late rejections if the timeout wins the race
+    evalPromise.catch(() => undefined);
+
+    try {
+      return await Promise.race([
+        evalPromise,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            const timeoutError = new Error('Redis rate limit check timed out');
+            timeoutError.name = 'TimeoutError';
+            reject(timeoutError);
+          }, TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS);
+          timeoutId.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
     }
   }
 

@@ -3,6 +3,8 @@ jest.mock('@lib/custom-config', () =>
 );
 
 import { Logger } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
 import {
   CustomConfigService,
   DEFAULT_TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE,
@@ -16,6 +18,7 @@ import {
   TRANSLATE_RATE_LIMIT_KEY_PREFIX,
   TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
   TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+  TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS,
   TranslateRateLimitService,
 } from '../../src/ai/translate-rate-limit.service';
 import {
@@ -289,6 +292,31 @@ describe('TranslateRateLimitService', () => {
       'Translate rate limit received unexpected Redis response; failing open',
     );
   });
+
+  it('fails open with a warning log when Redis eval hangs past timeout', async () => {
+    jest.useFakeTimers();
+    try {
+      const evalMock = jest
+        .fn()
+        .mockReturnValueOnce(new Promise<unknown>(() => undefined));
+      const service = new TranslateRateLimitService(
+        { eval: evalMock } as unknown as Redis,
+        {} as CustomConfigService,
+      );
+
+      const consumePromise = service.consume(userA);
+      await jest.advanceTimersByTimeAsync(
+        TRANSLATE_RATE_LIMIT_REDIS_TIMEOUT_MS,
+      );
+
+      await expect(consumePromise).resolves.toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Translate rate limit Redis check failed; failing open (reason=TimeoutError)',
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('Translate rate limit env validation', () => {
@@ -350,5 +378,32 @@ describe('Translate rate limit env validation', () => {
     { TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE: 'invalid' },
   ])('rejects invalid override %p', (override) => {
     expect(() => validate({ ...baseEnv, ...override })).toThrow();
+  });
+
+  it('exposes numeric overrides through CustomConfigService with ConfigModule validation', async () => {
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({
+          ignoreEnvFile: true,
+          validate: () =>
+            validate({
+              ...baseEnv,
+              TRANSLATE_RATE_LIMIT_USER_PER_MINUTE: '2',
+              TRANSLATE_RATE_LIMIT_USER_PER_DAY: '50',
+              TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE: '10',
+            }),
+        }),
+      ],
+      providers: [CustomConfigService],
+    }).compile();
+
+    try {
+      const configService = moduleRef.get(CustomConfigService);
+      expect(configService.TRANSLATE_RATE_LIMIT_USER_PER_MINUTE).toBe(2);
+      expect(configService.TRANSLATE_RATE_LIMIT_USER_PER_DAY).toBe(50);
+      expect(configService.TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE).toBe(10);
+    } finally {
+      await moduleRef.close();
+    }
   });
 });
