@@ -199,10 +199,16 @@ export class LlmService {
       payload = await response.json();
     } catch (error) {
       const reason = error instanceof Error ? error.name : 'UnknownError';
+      if (error instanceof SyntaxError) {
+        this.logger.error(
+          `Failed to parse translation gateway JSON (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs}, reason=${reason})`,
+        );
+        throw new Error('Failed to parse translation gateway response');
+      }
       this.logger.error(
-        `Failed to parse translation gateway JSON (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs}, reason=${reason})`,
+        `Failed to read translation gateway response body (chunk=${chunkIndex + 1}/${totalChunks}, chars=${text.length}, elapsedMs=${elapsedMs}, reason=${reason})`,
       );
-      throw new Error('Failed to parse translation gateway response');
+      throw error;
     }
 
     const result = translationResponse.safeParse(payload);

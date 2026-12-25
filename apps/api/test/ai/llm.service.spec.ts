@@ -178,6 +178,27 @@ describe('LlmService.translate', () => {
     loggerErrorSpy.mockRestore();
   });
 
+  it('rethrows non-SyntaxError body read errors such as TimeoutError unchanged', async () => {
+    const loggerErrorSpy = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation();
+    const timeoutError = new DOMException(
+      'The operation was aborted due to timeout',
+      'TimeoutError',
+    );
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => {
+        throw timeoutError;
+      },
+    });
+
+    await expect(
+      llmService.translate({ text: '안녕', targetLang: 'en-US' }),
+    ).rejects.toBe(timeoutError);
+    loggerErrorSpy.mockRestore();
+  });
+
   it.each([
     {
       choices: [{ finish_reason: 'length', message: { content: 'Truncated' } }],
