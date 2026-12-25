@@ -56,6 +56,11 @@ type WorkItem =
       parentTag?: string;
     };
 
+interface NodeFlags {
+  translatable: boolean;
+  containsExcluded: boolean;
+}
+
 export interface TranslationPlan {
   chunks: string[];
   reassemble: (translatedChunks: string[]) => string;
@@ -140,7 +145,7 @@ export function planTranslationChunks(
 
   const $ = loadFragment(source, { sourceCodeLocationInfo: true }, false);
   const rootNodes = $.root().contents().toArray() as unknown as DomNode[];
-  const translatableMap = buildTranslatableMap(rootNodes);
+  const nodeFlagsMap = buildNodeFlagsMap(rootNodes);
   const chunks: string[] = [];
   const segments: TemplateSegment[] = [];
 
@@ -301,9 +306,24 @@ export function planTranslationChunks(
         ? wrapper.open.length + wrapper.close.length
         : 0;
       const effectiveLimit = Math.max(1, maxChunkChars - wrapperOverhead);
-      const translatable = translatableMap.get(node) ?? false;
+      const flags = nodeFlagsMap.get(node) ?? {
+        translatable: false,
+        containsExcluded: false,
+      };
+      const { translatable, containsExcluded } = flags;
       const isPureWhitespaceNode =
         node.type === 'text' && nodeSlice.trim().length === 0;
+
+      if (!translatable && containsExcluded) {
+        flushGroup();
+        if (cursor < start) {
+          pushLiteral(source.slice(cursor, start));
+          cursor = start;
+        }
+        pushLiteral(nodeSlice);
+        cursor = end;
+        continue;
+      }
 
       if (!translatable && isPureWhitespaceNode) {
         if (groupStart !== null && groupEnd !== null) {
@@ -320,7 +340,10 @@ export function planTranslationChunks(
         continue;
       }
 
-      if (nodeSlice.length > effectiveLimit) {
+      if (
+        nodeSlice.length > effectiveLimit ||
+        (translatable && containsExcluded)
+      ) {
         flushGroup();
         if (cursor < start) {
           pushLiteral(source.slice(cursor, start));
@@ -339,7 +362,7 @@ export function planTranslationChunks(
           continue;
         }
 
-        // Push continuation for remaining siblings, then decompose oversized element.
+        // Push continuation for remaining siblings, then decompose element.
         const loc = node.sourceCodeLocation;
         const tagName = node.name?.toLowerCase();
         const children = node.children ?? [];
@@ -447,7 +470,7 @@ export function planTranslationChunks(
   };
 }
 
-function buildTranslatableMap(rootNodes: DomNode[]): WeakMap<DomNode, boolean> {
+function buildNodeFlagsMap(rootNodes: DomNode[]): WeakMap<DomNode, NodeFlags> {
   const order: DomNode[] = [];
   const stack: DomNode[] = [];
   for (let i = rootNodes.length - 1; i >= 0; i--) {
@@ -463,27 +486,43 @@ function buildTranslatableMap(rootNodes: DomNode[]): WeakMap<DomNode, boolean> {
     }
   }
 
-  const map = new WeakMap<DomNode, boolean>();
+  const map = new WeakMap<DomNode, NodeFlags>();
   for (let i = order.length - 1; i >= 0; i--) {
     const node = order[i];
-    if (node.type === 'comment' || node.type === 'directive') {
-      map.set(node, false);
+    if (
+      node.type === 'comment' ||
+      node.type === 'directive' ||
+      node.type === 'style' ||
+      node.type === 'script'
+    ) {
+      map.set(node, { translatable: false, containsExcluded: true });
     } else if (node.type === 'text') {
-      map.set(node, isNonEmptyVisibleText(node.data ?? ''));
+      map.set(node, {
+        translatable: isNonEmptyVisibleText(node.data ?? ''),
+        containsExcluded: false,
+      });
     } else if (node.type === 'tag') {
       const tagName = node.name?.toLowerCase();
       if (tagName && NON_TRANSLATABLE_TAGS.has(tagName)) {
-        map.set(node, false);
+        map.set(node, { translatable: false, containsExcluded: true });
       } else if (!node.children || node.children.length === 0) {
-        map.set(node, false);
+        map.set(node, { translatable: false, containsExcluded: false });
       } else {
-        map.set(
-          node,
-          node.children.some((child) => map.get(child) === true),
-        );
+        let translatable = false;
+        let containsExcluded = false;
+        for (const child of node.children) {
+          const childFlags = map.get(child);
+          if (childFlags?.translatable) {
+            translatable = true;
+          }
+          if (childFlags?.containsExcluded) {
+            containsExcluded = true;
+          }
+        }
+        map.set(node, { translatable, containsExcluded });
       }
     } else {
-      map.set(node, false);
+      map.set(node, { translatable: false, containsExcluded: false });
     }
   }
   return map;
