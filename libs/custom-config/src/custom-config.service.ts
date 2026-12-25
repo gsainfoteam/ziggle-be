@@ -2,6 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EnvironmentVariableKeys } from '@lib/custom-config/env.validation';
 
+export const DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_MINUTE = 10;
+export const DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_DAY = 100;
+export const DEFAULT_TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE = 60;
+
 @Injectable()
 export class CustomConfigService {
   constructor(private configService: ConfigService) {}
@@ -132,5 +136,27 @@ export class CustomConfigService {
 
   get HEALTH_MEMORY_RSS_LIMIT_MB(): number {
     return this.configService.get<number>('HEALTH_MEMORY_RSS_LIMIT_MB') ?? 200;
+  }
+
+  get TRANSLATE_RATE_LIMIT_USER_PER_MINUTE(): number {
+    return (
+      this.configService.get<number>('TRANSLATE_RATE_LIMIT_USER_PER_MINUTE') ??
+      DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_MINUTE
+    );
+  }
+
+  get TRANSLATE_RATE_LIMIT_USER_PER_DAY(): number {
+    return (
+      this.configService.get<number>('TRANSLATE_RATE_LIMIT_USER_PER_DAY') ??
+      DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_DAY
+    );
+  }
+
+  get TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE(): number {
+    return (
+      this.configService.get<number>(
+        'TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE',
+      ) ?? DEFAULT_TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE
+    );
   }
 }

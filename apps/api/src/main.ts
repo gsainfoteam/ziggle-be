@@ -77,6 +77,7 @@ async function bootstrap() {
       }
     },
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
+    exposedHeaders: ['Retry-After'],
     preflightContinue: false,
     optionsSuccessStatus: 204,
     credentials: true,
