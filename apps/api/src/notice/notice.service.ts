@@ -224,8 +224,8 @@ export class NoticeService {
     userUuid: string,
   ): Promise<ExpandedGeneralNoticeDto> {
     const notice = await this.noticeRepository.getNotice(id, userUuid);
-    if ((notice.currentDeadline === null) === !!additionalNoticeDto.deadline) {
-      throw new BadRequestException("Can't add or remove deadline");
+    if (notice.currentDeadline === null && additionalNoticeDto.deadline) {
+      throw new BadRequestException("Can't add deadline");
     }
 
     const updatedNotice = await this.noticeRepository

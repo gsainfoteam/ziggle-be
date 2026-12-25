@@ -32,11 +32,13 @@ export class AdditionalNoticeDto {
     example: '2021-08-01T00:00:00.000Z',
     description: '마감일, 가장 최근에 post한 것을 기준으로 설정됨',
     required: false,
+    nullable: true,
+    type: Date,
   })
   @Type(() => Date)
   @IsDate()
   @IsOptional()
-  deadline?: Date;
+  deadline?: Date | null;
 
   @ApiProperty({
     example: 'all',
