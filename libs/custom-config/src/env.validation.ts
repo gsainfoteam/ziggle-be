@@ -1,5 +1,6 @@
 import { plainToInstance } from 'class-transformer';
 import {
+  IsInt,
   IsNotEmpty,
   Min,
   IsNumber,
@@ -135,6 +136,21 @@ export class EnvironmentVariables {
   @IsNumber()
   @Min(200)
   HEALTH_MEMORY_RSS_LIMIT_MB?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  TRANSLATE_RATE_LIMIT_USER_PER_MINUTE?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  TRANSLATE_RATE_LIMIT_USER_PER_DAY?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE?: number;
 }
 
 export type EnvironmentVariableKeys = keyof EnvironmentVariables;

@@ -1,0 +1,185 @@
+import { InjectRedis } from '@nestjs-modules/ioredis';
+import { Injectable, Logger } from '@nestjs/common';
+import {
+  CustomConfigService,
+  DEFAULT_TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE,
+  DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_DAY,
+  DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_MINUTE,
+} from '@lib/custom-config';
+import { Loggable } from '@lib/logger/decorator/loggable';
+import Redis from 'ioredis';
+import { Trace } from '../otel/trace.decorator';
+import { TranslateRateLimitException } from './translate-rate-limit.exception';
+
+export const TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS = 60;
+export const TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS = 86_400;
+export const TRANSLATE_RATE_LIMIT_KEY_PREFIX = 'rate-limit:{ai:translate}';
+
+const BLOCKED_SCOPE_BY_INDEX: Record<number, string> = {
+  1: 'user_minute',
+  2: 'user_day',
+  3: 'global_minute',
+};
+
+/**
+ * Atomically checks user-minute, user-day, and global-minute fixed-window
+ * counters before incrementing any of them. Rejected requests do not burn
+ * quota in other buckets, and missing TTLs are healed automatically.
+ */
+export const TRANSLATE_RATE_LIMIT_LUA_SCRIPT = `
+local limits = { tonumber(ARGV[1]), tonumber(ARGV[3]), tonumber(ARGV[5]) }
+local windows = { tonumber(ARGV[2]), tonumber(ARGV[4]), tonumber(ARGV[6]) }
+
+local blocked = false
+local maxRetryAfter = 0
+local blockedBucket = 0
+
+for i = 1, 3 do
+  local current = tonumber(redis.call('GET', KEYS[i])) or 0
+  if current >= limits[i] then
+    blocked = true
+    local pttl = redis.call('PTTL', KEYS[i])
+    if pttl == -1 then
+      redis.call('EXPIRE', KEYS[i], windows[i])
+      pttl = windows[i] * 1000
+    elseif pttl <= 0 then
+      pttl = 1000
+    end
+    local retryAfter = math.ceil(pttl / 1000)
+    if retryAfter > maxRetryAfter then
+      maxRetryAfter = retryAfter
+      blockedBucket = i
+    end
+  end
+end
+
+if blocked then
+  return { 0, maxRetryAfter, blockedBucket }
+end
+
+for i = 1, 3 do
+  local newCount = redis.call('INCR', KEYS[i])
+  if newCount == 1 then
+    redis.call('EXPIRE', KEYS[i], windows[i])
+  else
+    local ttl = redis.call('TTL', KEYS[i])
+    if ttl < 0 then
+      redis.call('EXPIRE', KEYS[i], windows[i])
+    end
+  end
+end
+
+return { 1, 0, 0 }
+`;
+
+@Injectable()
+@Loggable()
+@Trace()
+export class TranslateRateLimitService {
+  private readonly logger = new Logger(TranslateRateLimitService.name);
+
+  constructor(
+    @InjectRedis() private readonly redis: Redis,
+    private readonly configService: CustomConfigService,
+  ) {}
+
+  async consume(userUuid: string): Promise<void> {
+    const userPerMinute = this.resolveLimit(
+      this.configService.TRANSLATE_RATE_LIMIT_USER_PER_MINUTE,
+      DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_MINUTE,
+    );
+    const userPerDay = this.resolveLimit(
+      this.configService.TRANSLATE_RATE_LIMIT_USER_PER_DAY,
+      DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_DAY,
+    );
+    const globalPerMinute = this.resolveLimit(
+      this.configService.TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE,
+      DEFAULT_TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE,
+    );
+
+    const userMinuteKey = `${TRANSLATE_RATE_LIMIT_KEY_PREFIX}:user:${userUuid}:min`;
+    const userDayKey = `${TRANSLATE_RATE_LIMIT_KEY_PREFIX}:user:${userUuid}:day`;
+    const globalMinuteKey = `${TRANSLATE_RATE_LIMIT_KEY_PREFIX}:global:min`;
+
+    let rawResult: unknown;
+    try {
+      rawResult = await this.redis.eval(
+        TRANSLATE_RATE_LIMIT_LUA_SCRIPT,
+        3,
+        userMinuteKey,
+        userDayKey,
+        globalMinuteKey,
+        userPerMinute,
+        TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+        userPerDay,
+        TRANSLATE_RATE_LIMIT_DAY_WINDOW_SECONDS,
+        globalPerMinute,
+        TRANSLATE_RATE_LIMIT_MINUTE_WINDOW_SECONDS,
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.name : 'UnknownError';
+      this.logger.warn(
+        `Translate rate limit Redis check failed; failing open (reason=${reason})`,
+      );
+      return;
+    }
+
+    const parsed = this.parseEvalResult(rawResult);
+    if (!parsed) {
+      this.logger.warn(
+        'Translate rate limit received unexpected Redis response; failing open',
+      );
+      return;
+    }
+
+    const { allowed, retryAfterSeconds, blockedBucket } = parsed;
+    if (!allowed) {
+      const scope = BLOCKED_SCOPE_BY_INDEX[blockedBucket] ?? 'unknown';
+      this.logger.warn(
+        `Translate rate limit exceeded (scope=${scope}, retryAfter=${retryAfterSeconds}s)`,
+      );
+      throw new TranslateRateLimitException(retryAfterSeconds);
+    }
+  }
+
+  private resolveLimit(
+    configured: number | undefined,
+    fallback: number,
+  ): number {
+    if (
+      typeof configured === 'number' &&
+      Number.isFinite(configured) &&
+      configured >= 1
+    ) {
+      return Math.floor(configured);
+    }
+    return fallback;
+  }
+
+  private parseEvalResult(rawResult: unknown): {
+    allowed: boolean;
+    retryAfterSeconds: number;
+    blockedBucket: number;
+  } | null {
+    if (!Array.isArray(rawResult) || rawResult.length < 3) {
+      return null;
+    }
+    const allowedCode = Number(rawResult[0]);
+    const retryAfter = Number(rawResult[1]);
+    const blockedBucket = Number(rawResult[2]);
+
+    if (
+      (allowedCode !== 0 && allowedCode !== 1) ||
+      !Number.isFinite(retryAfter) ||
+      !Number.isFinite(blockedBucket)
+    ) {
+      return null;
+    }
+
+    return {
+      allowed: allowedCode === 1,
+      retryAfterSeconds: Math.max(1, Math.ceil(retryAfter)),
+      blockedBucket,
+    };
+  }
+}
