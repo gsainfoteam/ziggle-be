@@ -49,6 +49,17 @@ model User {
   @@map("user")
 }
 
+model CampusAccessPolicy {
+  id            Int      @id @default(1)
+  enabled       Boolean  @default(false)
+  startsAt      DateTime @map("starts_at")
+  emailIssuedAt DateTime @map("email_issued_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  updatedBy     String   @map("updated_by") @db.Uuid
+
+  @@map("campus_access_policy")
+}
+
 model UserRecord {
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @default(now()) @map("updated_at")

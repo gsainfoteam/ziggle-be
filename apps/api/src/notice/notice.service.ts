@@ -8,10 +8,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { GetAllNoticeQueryDto } from './dto/req/getAllNotice.dto';
-import {
-  GeneralNoticeDto,
-  GeneralNoticeListDto,
-} from './dto/res/generalNotice.dto';
+import { GeneralNoticeListDto } from './dto/res/generalNotice.dto';
 import { NoticeRepository } from './notice.repository';
 import { GetNoticeDto } from './dto/req/getNotice.dto';
 import { ExpandedGeneralNoticeDto } from './dto/res/expandedGeneralNotice.dto';
@@ -66,8 +63,11 @@ export class NoticeService {
 
   async getNoticeList(
     getAllNoticeQueryDto: GetAllNoticeQueryDto,
-    userUuid: string,
+    userUuid?: string,
   ): Promise<GeneralNoticeListDto> {
+    if (!userUuid && getAllNoticeQueryDto.my) {
+      throw new ForbiddenException('Login required for personal notices');
+    }
     const [notices, total] = await Promise.all([
       this.noticeRepository.getNoticeList(getAllNoticeQueryDto, userUuid),
       this.noticeRepository.getTotalCount(getAllNoticeQueryDto, userUuid),
@@ -85,11 +85,13 @@ export class NoticeService {
   async getNotice(
     id: number,
     getNoticeDto: GetNoticeDto,
-    userUuid: string,
+    userUuid?: string,
   ): Promise<ExpandedGeneralNoticeDto> {
     let notice: NoticeFullContent;
     if (getNoticeDto.isViewed) {
-      await this.noticeRepository.updateUserRecord(id, userUuid);
+      if (userUuid) {
+        await this.noticeRepository.updateUserRecord(id, userUuid);
+      }
       notice = await this.noticeRepository.getNoticeWithView(id, userUuid);
     } else {
       notice = await this.noticeRepository.getNotice(id, userUuid);
