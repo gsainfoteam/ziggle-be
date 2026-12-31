@@ -22,6 +22,7 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { Request, Response } from 'express';
@@ -34,6 +35,7 @@ import {
   CAMPUS_SESSION_SCOPE,
 } from './constants/campus-access.constants';
 import { UpdateCampusPolicyDto } from './dto/req/updateCampusPolicy.dto';
+import { CampusRateLimitException } from './exceptions/campus-rate-limit.exception';
 import {
   CampusPolicyResDto,
   CampusSessionResDto,
@@ -69,20 +71,37 @@ export class CampusAccessController {
   @ApiForbiddenResponse({
     description: 'Campus enrollment closed or off-campus network',
   })
+  @ApiTooManyRequestsResponse({
+    description: 'Too Many Requests',
+    headers: {
+      'Retry-After': {
+        description: 'Seconds until the rate limit window resets',
+        schema: { type: 'integer' },
+      },
+    },
+  })
   async issue(
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<CampusSessionResDto> {
     res.setHeader('Cache-Control', 'no-store');
-    const { token, expiresAt } = await this.campusAccessService.issueSession(
-      req.ip,
-      req.cookies?.[CAMPUS_COOKIE],
-    );
-    res.cookie(CAMPUS_COOKIE, token, {
+    let issued: { token: string; expiresAt: string };
+    try {
+      issued = await this.campusAccessService.issueSession(
+        req.ip,
+        req.cookies?.[CAMPUS_COOKIE],
+      );
+    } catch (error) {
+      if (error instanceof CampusRateLimitException) {
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      }
+      throw error;
+    }
+    res.cookie(CAMPUS_COOKIE, issued.token, {
       ...CAMPUS_COOKIE_OPTIONS,
-      expires: new Date(expiresAt),
+      expires: new Date(issued.expiresAt),
     });
-    return { expiresAt, scope: CAMPUS_SESSION_SCOPE };
+    return { expiresAt: issued.expiresAt, scope: CAMPUS_SESSION_SCOPE };
   }
 
   @Delete('session')

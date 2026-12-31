@@ -3,6 +3,8 @@ import { CookieOptions } from 'express';
 export const CAMPUS_READ = 'campus-read';
 export const CAMPUS_COOKIE = '__Host-campus_session';
 export const CAMPUS_SESSION_PREFIX = 'campusSession';
+export const CAMPUS_RATE_LIMIT_PREFIX = 'campusSessionRateLimit';
+export const CAMPUS_RATE_LIMIT_WINDOW_SECONDS = 60;
 export const CAMPUS_SESSION_SCOPE = 'notice:read' as const;
 export const CAMPUS_POLICY_ID = 1;
 export const CAMPUS_TOKEN_BYTES = 32;

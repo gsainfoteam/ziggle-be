@@ -5,14 +5,19 @@
   UnauthorizedException,
 } from '@nestjs/common';
 import { CampusAccessPolicy } from '@generated/prisma/client';
-import { CustomConfigService } from '@lib/custom-config';
+import {
+  CustomConfigService,
+  DEFAULT_CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE,
+} from '@lib/custom-config';
 import { randomBytes } from 'node:crypto';
 import { BlockList } from 'node:net';
 import {
   isIpInSubnets,
+  normalizeIpAddress,
   parseSubnetList,
 } from '../shared/utils/ip-network.util';
 import { CampusAccessRepository } from './campus-access.repository';
+import { CampusRateLimitException } from './exceptions/campus-rate-limit.exception';
 import {
   CAMPUS_ENROLLMENT_GRACE_DAYS,
   CAMPUS_ENROLLMENT_GRACE_MS,
@@ -31,12 +36,20 @@ import { CampusSession, IssuedCampusSession } from './types/campusSession.type';
 @Injectable()
 export class CampusAccessService {
   private readonly campusNetworks: BlockList;
+  private readonly sessionRateLimitPerIpPerMinute: number;
 
   constructor(
     private readonly repository: CampusAccessRepository,
     config: CustomConfigService,
   ) {
     this.campusNetworks = parseSubnetList(config.CAMPUS_NETWORK_CIDRS);
+    const configuredLimit = config.CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE;
+    this.sessionRateLimitPerIpPerMinute =
+      typeof configuredLimit === 'number' &&
+      Number.isFinite(configuredLimit) &&
+      configuredLimit >= 1
+        ? Math.floor(configuredLimit)
+        : DEFAULT_CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE;
   }
 
   async getPolicy(): Promise<CampusPolicyResDto> {
@@ -94,11 +107,19 @@ export class CampusAccessService {
       });
     }
 
-    if (!isIpInSubnets(ip, this.campusNetworks)) {
+    if (!ip || !isIpInSubnets(ip, this.campusNetworks)) {
       throw new ForbiddenException({
         code: 'CAMPUS_NETWORK_REQUIRED',
         message: 'Connect to the GIST network to authenticate.',
       });
+    }
+
+    const rateLimit = await this.repository.consumeSessionRateLimit(
+      normalizeIpAddress(ip),
+      this.sessionRateLimitPerIpPerMinute,
+    );
+    if (!rateLimit.allowed) {
+      throw new CampusRateLimitException(rateLimit.retryAfterSeconds);
     }
 
     const token = randomBytes(CAMPUS_TOKEN_BYTES).toString('hex');

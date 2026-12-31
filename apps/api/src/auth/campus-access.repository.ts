@@ -5,6 +5,8 @@ import { RedisService } from 'libs/redis/src';
 import { createHash } from 'node:crypto';
 import {
   CAMPUS_POLICY_ID,
+  CAMPUS_RATE_LIMIT_PREFIX,
+  CAMPUS_RATE_LIMIT_WINDOW_SECONDS,
   CAMPUS_SESSION_PREFIX,
   CAMPUS_SESSION_SECONDS,
 } from './constants/campus-access.constants';
@@ -52,6 +54,17 @@ export class CampusAccessRepository {
   deleteSession(token: string): Promise<void> {
     return this.redis.del(this.hashToken(token), {
       prefix: CAMPUS_SESSION_PREFIX,
+    });
+  }
+
+  consumeSessionRateLimit(
+    ip: string,
+    limit: number,
+  ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+    return this.redis.consumeFixedWindowRateLimit(ip, {
+      prefix: CAMPUS_RATE_LIMIT_PREFIX,
+      ttl: CAMPUS_RATE_LIMIT_WINDOW_SECONDS,
+      limit,
     });
   }
 

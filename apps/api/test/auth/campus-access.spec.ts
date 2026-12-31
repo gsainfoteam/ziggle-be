@@ -8,7 +8,12 @@ import { PrismaService } from '@lib/prisma';
 import { RedisService } from 'libs/redis/src';
 import { CampusAccessService } from '../../src/auth/campus-access.service';
 import { CampusAccessRepository } from '../../src/auth/campus-access.repository';
-import { CAMPUS_SESSION_SECONDS } from '../../src/auth/constants/campus-access.constants';
+import { CampusRateLimitException } from '../../src/auth/exceptions/campus-rate-limit.exception';
+import {
+  CAMPUS_RATE_LIMIT_PREFIX,
+  CAMPUS_RATE_LIMIT_WINDOW_SECONDS,
+  CAMPUS_SESSION_SECONDS,
+} from '../../src/auth/constants/campus-access.constants';
 import {
   isIpInSubnets,
   parseSubnetList,
@@ -19,8 +24,10 @@ describe('Campus session policy', () => {
   let service: CampusAccessService;
   let policy: { enabled: boolean; startsAt: Date; emailIssuedAt: Date } | null;
   let store: Map<string, unknown>;
+  let rateCounts: Map<string, number>;
   const set = jest.fn();
   const upsert = jest.fn();
+  const consumeFixedWindowRateLimit = jest.fn();
   beforeEach(() => {
     jest.useFakeTimers().setSystemTime(new Date('2027-02-15T00:00:00Z'));
     policy = {
@@ -29,9 +36,20 @@ describe('Campus session policy', () => {
       emailIssuedAt: new Date('2027-02-20T00:00:00Z'),
     };
     store = new Map();
+    rateCounts = new Map();
     set.mockImplementation(async (key: string, value: unknown) => {
       store.set(key, value);
     });
+    consumeFixedWindowRateLimit.mockImplementation(
+      async (key: string, { limit }: { limit: number }) => {
+        const count = rateCounts.get(key) ?? 0;
+        if (count >= limit) {
+          return { allowed: false, retryAfterSeconds: 45 };
+        }
+        rateCounts.set(key, count + 1);
+        return { allowed: true, retryAfterSeconds: 0 };
+      },
+    );
     service = new CampusAccessService(
       new CampusAccessRepository(
         {
@@ -43,10 +61,12 @@ describe('Campus session policy', () => {
           del: async (key: string) => {
             store.delete(key);
           },
+          consumeFixedWindowRateLimit,
         } as unknown as RedisService,
       ),
       {
         CAMPUS_NETWORK_CIDRS: DEFAULT_GIST_NETWORK_CIDRS,
+        CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE: 2,
       } as CustomConfigService,
     );
   });
@@ -133,6 +153,41 @@ describe('Campus session policy', () => {
       await expect(service.requireSession(token)).rejects.toBeInstanceOf(
         UnauthorizedException,
       );
+  });
+
+  it('rate limits new session issuance per normalized IP without penalizing existing sessions', async () => {
+    const first = await service.issueSession('::ffff:203.237.40.1', undefined);
+    await service.issueSession('203.237.40.1', undefined);
+
+    expect(consumeFixedWindowRateLimit).toHaveBeenCalledTimes(2);
+    expect(consumeFixedWindowRateLimit).toHaveBeenNthCalledWith(
+      1,
+      '203.237.40.1',
+      {
+        prefix: CAMPUS_RATE_LIMIT_PREFIX,
+        ttl: CAMPUS_RATE_LIMIT_WINDOW_SECONDS,
+        limit: 2,
+      },
+    );
+
+    await expect(
+      service.issueSession('203.237.40.1', undefined),
+    ).rejects.toMatchObject({
+      retryAfterSeconds: 45,
+    });
+    await expect(
+      service.issueSession('203.237.40.1', undefined),
+    ).rejects.toBeInstanceOf(CampusRateLimitException);
+    expect(set).toHaveBeenCalledTimes(2);
+
+    // Existing valid sessions bypass rate limiting and preserve expiry.
+    await expect(
+      service.issueSession('203.237.40.1', first.token),
+    ).resolves.toEqual(first);
+    // Another campus IP has its own bucket.
+    await expect(
+      service.issueSession('203.237.40.2', undefined),
+    ).resolves.toBeDefined();
   });
 
   it('rejects invalid administrative date order', async () => {

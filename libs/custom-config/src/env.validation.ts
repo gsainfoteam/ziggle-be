@@ -159,6 +159,11 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   TRUSTED_PROXY_CIDRS?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE?: number;
 }
 
 export type EnvironmentVariableKeys = keyof EnvironmentVariables;

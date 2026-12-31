@@ -6,6 +6,7 @@ import { DEFAULT_GIST_NETWORK_CIDRS } from './gist-networks';
 export const DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_MINUTE = 10;
 export const DEFAULT_TRANSLATE_RATE_LIMIT_USER_PER_DAY = 100;
 export const DEFAULT_TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE = 60;
+export const DEFAULT_CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE = 30;
 
 @Injectable()
 export class CustomConfigService {
@@ -170,5 +171,13 @@ export class CustomConfigService {
 
   get TRUSTED_PROXY_CIDRS(): string {
     return this.configService.get<string>('TRUSTED_PROXY_CIDRS') ?? '';
+  }
+
+  get CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE(): number {
+    return (
+      this.configService.get<number>(
+        'CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE',
+      ) ?? DEFAULT_CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE
+    );
   }
 }

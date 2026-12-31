@@ -15,6 +15,7 @@ import { NoticeService } from '../../src/notice/notice.service';
 import { CampusNoticeGuard } from '../../src/auth/guard/campus-notice.guard';
 import { CampusAccessService } from '../../src/auth/campus-access.service';
 import { CampusAccessController } from '../../src/auth/campus-access.controller';
+import { CampusRateLimitException } from '../../src/auth/exceptions/campus-rate-limit.exception';
 import { AuthService } from '../../src/auth/auth.service';
 import { JwtStrategy } from '../../src/auth/guard/jwt.strategy';
 import { JwtGuard } from '../../src/auth/guard/jwt.guard';
@@ -38,6 +39,10 @@ describe('Campus notice and administrative HTTP authorization', () => {
   const getNoticeList = jest.fn().mockResolvedValue({ notices: [] });
   const updatePolicy = jest.fn().mockResolvedValue({ enabled: true });
   const revokeSession = jest.fn().mockResolvedValue(undefined);
+  const issueSession = jest.fn().mockResolvedValue({
+    token: 'opaque-test-token',
+    expiresAt: '2027-03-01T00:00:00Z',
+  });
   const getStatus = jest.fn().mockResolvedValue({
     enabled: true,
     startsAt: '2027-02-14T00:00:00.000Z',
@@ -76,10 +81,7 @@ describe('Campus notice and administrative HTTP authorization', () => {
             getStatus,
             updatePolicy,
             revokeSession,
-            issueSession: async () => ({
-              token: 'opaque-test-token',
-              expiresAt: '2027-03-01T00:00:00Z',
-            }),
+            issueSession,
             requireSession: async (value: string) => {
               if (value !== 'valid-session') throw new UnauthorizedException();
             },
@@ -138,6 +140,19 @@ describe('Campus notice and administrative HTTP authorization', () => {
       /__Host-campus_session=opaque-test-token; Path=\/;.*HttpOnly; Secure; SameSite=Strict/,
     );
     expect(response.headers['cache-control']).toBe('no-store');
+  });
+
+  it('returns 429 with Retry-After when campus session rate limit is exceeded', async () => {
+    issueSession.mockRejectedValueOnce(new CampusRateLimitException(42));
+    const response = await request(app.getHttpServer())
+      .post('/auth/campus/session')
+      .expect(429);
+    expect(response.headers['retry-after']).toBe('42');
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.body).toMatchObject({
+      statusCode: 429,
+      code: 'CAMPUS_RATE_LIMIT_EXCEEDED',
+    });
   });
 
   it('revokes the session and clears the cookie with matching attributes', async () => {

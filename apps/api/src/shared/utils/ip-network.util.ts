@@ -6,7 +6,7 @@ function toIpVersion(family: number): IPVersion {
   return family === 4 ? 'ipv4' : 'ipv6';
 }
 
-function normalizeIpAddress(ip: string): string {
+export function normalizeIpAddress(ip: string): string {
   if (ip.toLowerCase().startsWith(IPV4_MAPPED_PREFIX)) {
     const mappedIpv4 = ip.slice(IPV4_MAPPED_PREFIX.length);
     if (isIP(mappedIpv4) === 4) {
