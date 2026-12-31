@@ -151,6 +151,19 @@ export class EnvironmentVariables {
   @IsInt()
   @Min(1)
   TRANSLATE_RATE_LIMIT_GLOBAL_PER_MINUTE?: number;
+
+  @IsOptional()
+  @IsString()
+  CAMPUS_NETWORK_CIDRS?: string;
+
+  @IsOptional()
+  @IsString()
+  TRUSTED_PROXY_CIDRS?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  CAMPUS_SESSION_RATE_LIMIT_PER_IP_PER_MINUTE?: number;
 }
 
 export type EnvironmentVariableKeys = keyof EnvironmentVariables;

@@ -33,7 +33,7 @@ export class NoticeRepository {
   ) {}
 
   private getNoticeInclude(
-    userUuid: string,
+    userUuid?: string,
     isList = false,
   ): Prisma.NoticeInclude {
     return {
@@ -63,7 +63,8 @@ export class NoticeRepository {
       group: true,
       UserRecord: {
         where: {
-          userUuid,
+          // An omitted Prisma filter would expose every user's personal record.
+          userUuid: userUuid ?? { in: [] },
         },
         select: {
           isViewed: true,
@@ -112,6 +113,7 @@ export class NoticeRepository {
     }: GetAllNoticeQueryDto,
     userUuid?: string,
   ): Promise<number> {
+    if (my && !userUuid) return 0;
     return await this.prismaService.notice.count({
       where: {
         deletedAt: null,
@@ -160,8 +162,9 @@ export class NoticeRepository {
       groupId,
       authorId,
     }: GetAllNoticeQueryDto,
-    userUuid: string,
+    userUuid?: string,
   ): Promise<NoticeListContent[]> {
+    if (my && !userUuid) return [];
     return this.prismaService.notice
       .findMany({
         take: limit,
@@ -211,7 +214,7 @@ export class NoticeRepository {
    * @param id the notice id
    * @returns the notice
    */
-  async getNotice(id: number, userUuid: string): Promise<NoticeFullContent> {
+  async getNotice(id: number, userUuid?: string): Promise<NoticeFullContent> {
     return this.prismaService.notice
       .findUniqueOrThrow({
         where: {
@@ -243,7 +246,7 @@ export class NoticeRepository {
    */
   async getNoticeWithView(
     id: number,
-    userUuid: string,
+    userUuid?: string,
   ): Promise<NoticeFullContent> {
     return this.prismaService.notice
       .update({

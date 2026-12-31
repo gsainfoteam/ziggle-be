@@ -14,6 +14,10 @@ import ms, { StringValue } from 'ms';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { AdminGuard } from './guard/admin.guard';
+import { CampusAccessService } from './campus-access.service';
+import { CampusAccessController } from './campus-access.controller';
+import { CampusNoticeGuard } from './guard/campus-notice.guard';
+import { CampusAccessRepository } from './campus-access.repository';
 
 @Module({
   imports: [
@@ -37,6 +41,9 @@ import { AdminGuard } from './guard/admin.guard';
     RedisModule,
   ],
   providers: [
+    CampusAccessService,
+    CampusAccessRepository,
+    CampusNoticeGuard,
     AuthService,
     AuthRepository,
     JwtGuard,
@@ -46,7 +53,13 @@ import { AdminGuard } from './guard/admin.guard';
     JwtOptionalStrategy,
     AnonymousStrategy,
   ],
-  controllers: [AuthController],
-  exports: [JwtOptionalGuard, JwtGuard, AdminGuard],
+  controllers: [AuthController, CampusAccessController],
+  exports: [
+    JwtOptionalGuard,
+    JwtGuard,
+    AdminGuard,
+    CampusNoticeGuard,
+    CampusAccessService,
+  ],
 })
 export class AuthModule {}

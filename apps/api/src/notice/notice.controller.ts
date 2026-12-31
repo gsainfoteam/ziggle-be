@@ -40,7 +40,8 @@ import { GetUser } from '../user/decorator/get-user.decorator';
 import { GroupsGuard } from '@lib/infoteam-groups/guard/groups.guard';
 import { GetGroups } from '../user/decorator/get-groups.decorator';
 import { GroupsUserInfo } from '@lib/infoteam-groups/types/groups.type';
-import { JwtGuard } from '../auth/guard/jwt.guard';
+import { CampusNoticeGuard } from '../auth/guard/campus-notice.guard';
+import { CampusRead } from '../auth/decorator/campus-read.decorator';
 import { CreateNoticeResDto } from './dto/res/createNoticeRes.dto';
 import { OtelClassSerializerInterceptor } from '../otel/otel-class-serializer.interceptor';
 import { GetNoticeDto } from './dto/req/getNotice.dto';
@@ -50,7 +51,7 @@ import { BookmarkNoticeDto } from './dto/req/bookmarkNotice.dto';
 @ApiBearerAuth('jwt')
 @ApiSecurity('groups-auth')
 @ApiForbiddenResponse({ description: 'Consent required' })
-@UseGuards(JwtGuard)
+@UseGuards(CampusNoticeGuard)
 @Controller('notice')
 @UsePipes(new ValidationPipe({ transform: true }))
 @UseInterceptors(OtelClassSerializerInterceptor)
@@ -68,9 +69,10 @@ export class NoticeController {
   @ApiUnauthorizedResponse({ description: 'Unauthorized' })
   @ApiInternalServerErrorResponse({ description: 'Internal Server Error' })
   @Get()
+  @CampusRead()
   async getNoticeList(
     @Query() query: GetAllNoticeQueryDto,
-    @GetUser() user: User,
+    @GetUser() user: User | undefined,
   ): Promise<GeneralNoticeListDto> {
     return this.noticeService.getNoticeList(query, user?.uuid);
   }
@@ -86,10 +88,11 @@ export class NoticeController {
   @ApiUnauthorizedResponse({ description: 'Unauthorized' })
   @ApiInternalServerErrorResponse({ description: 'Internal Server Error' })
   @Get(':id')
+  @CampusRead()
   async getNotice(
     @Param('id', ParseIntPipe) id: number,
     @Query() query: GetNoticeDto,
-    @GetUser() user: User,
+    @GetUser() user: User | undefined,
   ): Promise<ExpandedGeneralNoticeDto> {
     return this.noticeService.getNotice(id, query, user?.uuid);
   }

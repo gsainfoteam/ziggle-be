@@ -5,6 +5,27 @@ import { CacheNotFoundException } from './exceptions/cacheNotFound.exception';
 import { CacheConfig } from './types/cacheConfig.type';
 import { CustomConfigService } from '@lib/custom-config';
 
+const FIXED_WINDOW_RATE_LIMIT_LUA_SCRIPT = `
+local limit = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local current = tonumber(redis.call('GET', KEYS[1])) or 0
+if current >= limit then
+  local pttl = redis.call('PTTL', KEYS[1])
+  if pttl < 0 then
+    redis.call('EXPIRE', KEYS[1], window)
+    pttl = window * 1000
+  elseif pttl == 0 then
+    pttl = 1000
+  end
+  return { 0, math.ceil(pttl / 1000) }
+end
+local nextCount = redis.call('INCR', KEYS[1])
+if nextCount == 1 or redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], window)
+end
+return { 1, 0 }
+`;
+
 @Injectable()
 export class RedisService implements OnModuleDestroy {
   private readonly redisClient: Redis;
@@ -61,6 +82,23 @@ export class RedisService implements OnModuleDestroy {
   ): Promise<void> {
     this.logger.log(`Deleting cache for key: ${key}`);
     await this.redisClient.del(`${prefix}:${key}`);
+  }
+
+  async consumeFixedWindowRateLimit(
+    key: string,
+    { prefix = 'default', ttl, limit }: CacheConfig & { limit: number },
+  ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+    const result = (await this.redisClient.eval(
+      FIXED_WINDOW_RATE_LIMIT_LUA_SCRIPT,
+      1,
+      `${prefix}:${key}`,
+      limit,
+      ttl,
+    )) as [number, number];
+    return {
+      allowed: result[0] === 1,
+      retryAfterSeconds: result[1],
+    };
   }
 
   async onModuleDestroy() {

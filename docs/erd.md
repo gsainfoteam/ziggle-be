@@ -33,6 +33,15 @@ ETC ETC
     }
   
 
+  "campus_access_policy" {
+    Int id
+    Boolean enabled
+    DateTime starts_at
+    DateTime email_issued_at
+    DateTime updated_at
+    String updated_by
+    }
+
   "user_record" {
     DateTime created_at 
     DateTime updated_at 

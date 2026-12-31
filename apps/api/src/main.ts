@@ -1,5 +1,6 @@
 import { initializeOpenTelemetry, shutdownOpenTelemetry } from './otel';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { Logger } from '@nestjs/common';
 import cookieParser from 'cookie-parser';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -9,11 +10,16 @@ import { CustomConfigService } from '@lib/custom-config';
 import { initializeMetrics } from '@lib/metrics';
 import { ApiModule } from './api.module';
 import { MetricsInterceptor } from './metrics/metrics.interceptor';
+import { isIpInSubnets, parseSubnetList } from './shared/utils/ip-network.util';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
-  const app = await NestFactory.create(ApiModule);
+  const app = await NestFactory.create<NestExpressApplication>(ApiModule);
   const customConfigService = app.get(CustomConfigService);
+  const trustedProxies = parseSubnetList(
+    customConfigService.TRUSTED_PROXY_CIDRS,
+  );
+  app.set('trust proxy', (ip: string) => isIpInSubnets(ip, trustedProxies));
   // swagger auth config
   app.use(
     ['/api'],
